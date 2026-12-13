@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc14) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0) ----");
 }
 
 static void LogLine(const char *msg)
