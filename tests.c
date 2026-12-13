@@ -171,7 +171,7 @@ static void Smoke(void)
     if (!GetEnvironmentVariableA("CRYO_PHYSX_PROFILE", NULL, 0))
         SetEnvironmentVariableA("CRYO_PHYSX_PROFILE", "1");
     SetEnvironmentVariableA("CRYO_PHYSX_STEP", NULL);   /* default: 60 Hz fluids only */
-    SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", "1"); /* opt-in extra GPU compartments */
+    SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", "3"); /* all three extra GPU compartments */
     sdk = create(0x02070300, NULL, NULL, sdkDesc, &error);
     printf("SDK %p error %u\n", sdk, error);
     assert(sdk);

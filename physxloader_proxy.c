@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc8) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc9) ----");
 }
 
 static void LogLine(const char *msg)
@@ -168,7 +168,7 @@ typedef void *(__cdecl *PFN_CreateSDK)(unsigned ver, void *alloc, void *out, con
 #define VT_SCENE_FLUIDS           0x1ac
 #define VT_FLUID_WRITEDATA        0x030
 #define GPU_LIMIT                 16    /* GPU fluids per compartment */
-#define EXTRA_GPU                 3     /* extra GPU compartments: 64 GPU fluids in all */
+#define EXTRA_GPU                 3     /* most extra GPU compartments: 64 GPU fluids in all */
 #define NX_DC_GPU_AUTO            0xffff0001u
 #define MAX_TRACKED               128
 #define VT_SCENE_SETTIMING        0x100
@@ -191,7 +191,8 @@ typedef ParticleData *(__fastcall *GetWriteData)(void *, void *, ParticleData *)
 static PFN_Method1 g_origCreateScene, g_origCreateFluid;
 static ReleaseScene g_origReleaseScene;
 static BYTE *g_core;
-static BOOL g_profile, g_compare, g_predict, g_multiGpu;
+static BOOL g_profile, g_compare, g_predict;
+static unsigned g_multiGpu;         /* extra GPU compartments allowed (0-3) */
 static unsigned g_stepHz;           /* fluid step rate; 0 keeps the game's step */
 static BOOL g_stepScene;            /* CRYO_PHYSX_STEP given: also rescale the scene */
 static PFN_SetTiming g_origSetTiming, g_origCompSetTiming;
@@ -611,7 +612,7 @@ static void CopyTiming(void *from, void *to)
 static void *TryExtraGPU(SceneState *s, const void *desc, void *game)
 {
     unsigned copy[FLUIDDESC_SIZE / 4], i;
-    for (i = 0; i < EXTRA_GPU; ++i) {
+    for (i = 0; i < g_multiGpu && i < EXTRA_GPU; ++i) {
         void *fluid;
         if (!s->extra[i]) {
             unsigned cd[7] = {NX_SCT_FLUID, NX_DC_GPU_AUTO, 0x42c80000, 8, 8, 0, 0x3f800000};
@@ -829,10 +830,18 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     g_profile = Enabled("CRYO_PHYSX_PROFILE", FALSE);
     g_compare = Enabled("CRYO_PHYSX_COMPARE", TRUE);
     g_predict = Enabled("CRYO_PHYSX_PREDICT", TRUE);
-    /* With 2 GB, a third GPU compartment ran the game out of memory in the Chronos
-     * fight (CpuHeapMalloc failure in PhysX's GPU mirroring), so extra GPU
-     * compartments are on by default only when the game has 4 GB (LAA flag). */
-    g_multiGpu = Enabled("CRYO_PHYSX_MULTIGPU", AddressLimit() > 0x80000000u);
+    /* Each GPU compartment takes a large share of a PhysX GPU-mirroring resource.
+     * In the Chronos fight PhysX failed an internal allocation (CpuHeapMalloc in
+     * PxgMirrored.h) and crashed 13-15 s after a 3rd compartment at 2 GB and a
+     * 4th at 4 GB, with free address space left. Two compartments held up in
+     * both, so the default is one extra with 4 GB (32 GPU fluids), none with 2 GB.
+     * CRYO_PHYSX_MULTIGPU=0-3 sets the number of extra compartments. */
+    {
+        char value[4];
+        DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", value, sizeof(value));
+        g_multiGpu = AddressLimit() > 0x80000000u ? 1 : 0;
+        if (n == 1 && *value >= '0' && *value <= '3') g_multiGpu = *value - '0';
+    }
     {
         char value[8];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_STEP", value, sizeof(value));
