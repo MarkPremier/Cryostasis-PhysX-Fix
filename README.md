@@ -36,13 +36,28 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
    parameters and particle counts, in a CPU fluid compartment. The first 16 fluids stay
    on the GPU, and slots free up again as fluids are released. Nothing is removed or
    scaled down.
-2. **Stutter fix.** The game calls `NxFluid::setViscosity(0)` on spark effects every frame,
-   about 19,000 times in a few minutes. PhysX ignores the value because it is invalid, but
-   each call still goes through PhysX's error-reporting path, which causes hitches when
-   many effects are on screen. The proxy drops calls with a viscosity of 0 or below, so
-   physics behaves exactly as before, just without the cost.
+2. **Stutter fix.** The game re-applies each spark fluid's whole physics setup (stiffness,
+   viscosity, damping, restitution, adhesion, collision response) for every particle it
+   adds. Some of the values are invalid: `setViscosity(0)` alone ran about 19,000 times in
+   a few minutes, and PhysX rejects each one through its error-reporting path, which causes
+   hitches when many effects are on screen. The proxy now handles all eight setters:
+   - values PhysX would reject anyway are dropped (the test suite checks each one against
+     NVIDIA's own setters);
+   - values equal to the fluid's current setting are skipped, comparing against PhysX's
+     own getter, so there's no cache to go stale;
+   - everything else goes to PhysX unchanged.
 
-No game files are modified.
+   Physics behaves exactly as before. In the test suite, 800,000 repeated setter calls
+   take about 5 ms instead of 28 ms.
+3. **No wasted GPU attempts.** Once a scene has confirmed that all 16 GPU slots are full,
+   further fluids go straight to the CPU compartment instead of failing on the GPU first.
+   It counts the live GPU fluids from the scene itself at each request, so a released slot
+   is used again immediately. If the direct CPU route ever fails, the old GPU-then-CPU path
+   runs as before.
+
+The proxy checks the exact PhysX 2.7.3.57 runtime and every method address before it
+hooks anything; on any other build it passes everything through unchanged. No game files
+are modified.
 
 ## Requirements
 
@@ -64,10 +79,45 @@ To uninstall, delete `PhysXLoader.dll` from the game folder.
 
 ## Log file
 
-The proxy writes `PhysXFluidFix.log` next to the DLL; the previous run is kept as
-`PhysXFluidFix.previous.log`. The log shows when a fluid fell back to the CPU, how many
-invalid viscosity calls were dropped, and any crash exception addresses. That's useful
-for bug reports.
+The proxy writes `PhysXFluidFix.log` next to the DLL. Once it passes 1 MB, the old log is
+kept as `PhysXFluidFix.previous.log`. For each scene it logs a summary when the scene
+ends or the game exits:
+- how many fluids were created;
+- the peak live fluids and peak GPU fluids;
+- how many went to the CPU (and how many of those skipped the GPU attempt);
+- any creation failures and invalid calls dropped;
+- any crash exception addresses.
+
+That's useful for bug reports.
+
+### Options (environment variables, for testing)
+
+| Variable | Default | Effect |
+|---|---|---|
+| `CRYO_PHYSX_COMPARE` | 1 | Skip setter calls that don't change the value. `0` forwards them. |
+| `CRYO_PHYSX_PREDICT` | 1 | Send fluids straight to the CPU once the GPU is confirmed full. `0` always tries the GPU first. |
+| `CRYO_PHYSX_PROFILE` | 0 | `1` adds per-setter counts, particle counts and creation timings to the log. |
+
+From Steam you can set one with the launch option `cmd /c "set CRYO_PHYSX_PROFILE=1&& %command%"`.
+
+## Optional: shared Chronos spark fluids
+
+Every Chronos particle collision makes two new 1,000-particle spark fluids, and their
+physics settings are identical. `chronos.py` (Python 3.9+) can switch the two Chronos
+spark presets to the game's own fluid reuse (`Phys_GetFluidByUid`, already used by
+bullet impacts), so overlapping collisions share two fluids instead of making new ones.
+Particle counts stay at 1,000.
+
+This edits three game scripts, so it's separate from the DLL and off unless you install it:
+
+```
+python chronos.py check      # verify the scripts are the known Steam versions
+python chronos.py install    # back them up (*.pre-chronos.bak) and patch them
+python chronos.py restore    # put the originals back
+```
+
+It refuses to run on scripts it doesn't recognise or that you've edited. It hasn't been
+checked visually in the Chronos fight yet.
 
 ## Building from source
 
@@ -78,7 +128,13 @@ through `vswhere`). Then run:
 build.cmd
 ```
 
-The output is `PhysXLoader.dll` (32-bit).
+The output is `PhysXLoader.dll` (32-bit). `build.cmd test` also builds and runs `tests.c`
+against the installed PhysX runtime. It covers:
+- each setter, including that every value the proxy drops is also ignored by PhysX;
+- 16 GPU fluids plus 8 CPU overflow fluids;
+- GPU slot reuse after a release.
+
+`python test_chronos.py` tests the Chronos script tool on a temporary copy of the scripts.
 
 ## Other tips
 
@@ -90,5 +146,6 @@ The output is `PhysXLoader.dll` (32-bit).
 
 - This project contains no NVIDIA or game binaries. It forwards to the PhysX runtime
   you already have installed.
-- Tested on Windows 11 with the Steam version, playing through the Chronos fight with
-  Advanced PhysX on.
+- 1.0.0 was tested on Windows 11 with the Steam version, playing through the Chronos fight
+  with Advanced PhysX on. The 1.3.0 changes pass the test suite on the real PhysX runtime
+  and an RTX GPU but haven't been played in game yet.

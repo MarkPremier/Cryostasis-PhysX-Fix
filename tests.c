@@ -1,0 +1,179 @@
+/* x86 smoke test. Exercise the built DLL through its public loader exports. */
+#include "physxloader_proxy.c"
+#include <assert.h>
+
+static BOOL IsGpu(void *f)
+{
+    return **(BYTE ***)((BYTE *)f + 0x14) == g_core + 0x2c3734;
+}
+
+static void Benchmark(void *fluid)
+{
+    LARGE_INTEGER a, b, hz;
+    unsigned mode, i, j;
+    QueryPerformanceFrequency(&hz);
+    for (mode = 0; mode < 2; ++mode) {
+        SetFloat setters[8];
+        for (i = 0; i < 8; ++i) {
+            Property *p = &g_props[i];
+            setters[i] = mode ? (SetFloat)*Slot(fluid, p->setOff) : (SetFloat)(g_core + p->setRva);
+        }
+        QueryPerformanceCounter(&a);
+        for (j = 0; j < 100000; ++j)
+            for (i = 0; i < 8; ++i) setters[i](fluid, NULL, 0.375f);
+        QueryPerformanceCounter(&b);
+        printf("800k repeated valid writes (%s): %.3f ms\n", mode ? "filtered" : "original",
+               1000.0 * (b.QuadPart - a.QuadPart) / hz.QuadPart);
+    }
+}
+
+static void Overflow(void *scene, unsigned *fd)
+{
+    unsigned cd[7] = {1, 0xffff0001, 0x42c80000, 8, 8, 0, 0x3f800000};
+    void *comp = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATECOMPARTMENT))(scene, NULL, cd);
+    PFN_Method1 create = (PFN_Method1)*Slot(scene, VT_SCENE_CREATEFLUID);
+    ReleaseScene drop = (ReleaseScene)*Slot(scene, 0x1a4);
+    unsigned i, original[FLUIDDESC_SIZE/4];
+    void *items[24];
+    unsigned counts[24] = {0};
+    float positions[24][128][3];
+    if (!comp) { puts("SKIP: no hardware compartment"); return; }
+    fd[FLUIDDESC_FLAGS/4] |= NX_FF_HARDWARE;
+    fd[FLUIDDESC_COMPARTMENT/4] = (unsigned)comp;
+    for (i = 0; i < ARRAYSIZE(items); ++i) {
+        fd[0xb4/4] = (unsigned)&counts[i];
+        fd[0xb8/4] = (unsigned)positions[i];
+        fd[0xd4/4] = 12;
+        memcpy(original, fd, sizeof(original));
+        items[i] = create(scene, NULL, fd);
+        assert(items[i]);
+        if (!i && !IsGpu(items[i])) {
+            printf("SKIP: no GPU backend (vtable RVA %x)\n",
+                (unsigned)(**(BYTE ***)((BYTE *)items[i]+0x14) - g_core));
+            drop(scene, NULL, items[i]);
+            return;
+        }
+        assert(IsGpu(items[i]) == (i < 16));
+        assert(!memcmp(fd, original, sizeof(original)));
+        if (i == 0 || i == 16) {
+            unsigned j;
+            for (j = 0; j < ARRAYSIZE(g_props); ++j) {
+                Property *p = &g_props[j];
+                SetFloat set = (SetFloat)*Slot(items[i], p->setOff);
+                GetFloat get = (GetFloat)*Slot(items[i], p->getOff);
+                set(items[i], NULL, 0.625f);
+                set(items[i], NULL, 0.625f);
+                assert(get(items[i], NULL) == 0.625f);
+            }
+        }
+    }
+    drop(scene, NULL, items[4]);
+    fd[0xb4/4] = (unsigned)&counts[4];
+    fd[0xb8/4] = (unsigned)positions[4];
+    items[4] = create(scene, NULL, fd);
+    assert(items[4] && IsGpu(items[4]));
+    for (i = 0; i < ARRAYSIZE(items); ++i) drop(scene, NULL, items[i]);
+    puts("Passed: 16 GPU + 8 CPU, descriptor integrity, GPU slot reuse");
+}
+
+static void Smoke(void)
+{
+    HMODULE dll = LoadLibraryA(".\\PhysXLoader.dll");
+    PFN_CreateSDK create;
+    void (__cdecl *release)(void *);
+    void *sdk, *scene, *fluid;
+    unsigned sdkDesc[16] = {65536, 256, 2048, 0, 0}, error = 0;
+    unsigned sd[64] = {0}, fd[FLUIDDESC_SIZE/4] = {0}, i;
+    assert(dll);
+    for (i = 0; i < 10; ++i) assert(GetProcAddress(dll, g_names[i]));
+    create = (PFN_CreateSDK)GetProcAddress(dll, "NxCreatePhysicsSDK");
+    release = (void (__cdecl *)(void *))GetProcAddress(dll, "NxReleasePhysicsSDK");
+    if (!GetEnvironmentVariableA("CRYO_PHYSX_PROFILE", NULL, 0))
+        SetEnvironmentVariableA("CRYO_PHYSX_PROFILE", "1");
+    sdk = create(0x02070300, NULL, NULL, sdkDesc, &error);
+    printf("SDK %p error %u\n", sdk, error);
+    assert(sdk);
+    g_core = (BYTE *)GetModuleHandleA("PhysXCore.dll");
+    assert(Supported(g_core));
+    assert(*Slot(sdk, VT_SDK_CREATESCENE) != g_core + 0x130810);
+    sd[0x24/4] = 0x3d23d70a; /* 0.04 */
+    sd[0x28/4] = 1;
+    sd[0x78/4] = 4;
+    scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
+    printf("Scene %p\n", scene);
+    assert(scene && *Slot(scene, VT_SCENE_CREATEFLUID) != g_core + 0x141600);
+    fd[0x40/4] = 128;
+    fd[0x48/4] = 0x41200000; /* 10 */
+    fd[0x4c/4] = 0x447a0000; /* 1000 */
+    fd[0x50/4] = 0x40000000; /* 2 */
+    fd[0x54/4] = 0x40400000; /* 3 */
+    fd[0x58/4] = 0x3e800000; /* 0.25 */
+    fd[0x5c/4] = 8;
+    fd[0x60/4] = 0x41a00000; /* 20 */
+    fd[0x64/4] = 0x40c00000; /* 6 */
+    fd[0x98/4] = 1;
+    fd[0x9c/4] = 3;
+    fd[FLUIDDESC_FLAGS/4] = 4;
+    fluid = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATEFLUID))(scene, NULL, fd);
+    printf("Fluid %p\n", fluid);
+    assert(fluid);
+    for (i = 0; i < ARRAYSIZE(g_props); ++i) {
+        Property *p = &g_props[i];
+        SetFloat set = (SetFloat)*Slot(fluid, p->setOff);
+        GetFloat get = (GetFloat)*Slot(fluid, p->getOff);
+        assert((BYTE *)set != g_core + p->setRva);
+        assert((BYTE *)get == g_core + p->getRva);
+        set(fluid, NULL, 0.375f);
+        set(fluid, NULL, 0.375f);
+        set(fluid, NULL, -1.0f);
+        assert(get(fluid, NULL) == 0.375f);
+        set(fluid, NULL, 0.0f);
+        assert(get(fluid, NULL) == (p->range == POSITIVE ? 0.375f : 0.0f));
+    }
+    /* Every value the proxy drops must be one PhysX itself ignores: call the
+     * original setters directly and check that the stored value is unchanged. */
+    for (i = 0; i < ARRAYSIZE(g_props); ++i) {
+        Property *p = &g_props[i];
+        SetFloat original = (SetFloat)(g_core + p->setRva);
+        GetFloat get = (GetFloat)*Slot(fluid, p->getOff);
+        float rejected[3] = {-1.0f, -0.001f, 0.0f};
+        unsigned k, n = p->range == POSITIVE ? 3 : 2;
+        original(fluid, NULL, 0.5f);
+        assert(get(fluid, NULL) == 0.5f);
+        for (k = 0; k < n; ++k) {
+            original(fluid, NULL, rejected[k]);
+            if (get(fluid, NULL) != 0.5f) {
+                printf("FAIL: PhysX accepts %s = %g, which the proxy drops\n", p->name, rejected[k]);
+                assert(0);
+            }
+        }
+        if (p->range == UNIT_INTERVAL) {
+            original(fluid, NULL, 1.001f);
+            if (get(fluid, NULL) != 0.5f) {
+                printf("FAIL: PhysX accepts %s = 1.001, which the proxy drops\n", p->name);
+                assert(0);
+            }
+            original(fluid, NULL, 1.0f);
+            assert(get(fluid, NULL) == 1.0f);
+        }
+    }
+    puts("Passed: every value the proxy drops is also ignored by PhysX");
+    Benchmark(fluid);
+    ((ReleaseScene)*Slot(scene, 0x1a4))(scene, NULL, fluid);
+    Overflow(scene, fd);
+    ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
+    scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
+    assert(scene);
+    assert(!((GetCount)*Slot(scene, VT_SCENE_COUNT))(scene, NULL));
+    ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
+    release(sdk);
+    puts("Real PhysX SDK test passed");
+}
+
+int main(void)
+{
+    setbuf(stdout, NULL);
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    Smoke();
+    return 0;
+}

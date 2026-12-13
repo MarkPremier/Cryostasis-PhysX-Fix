@@ -24,6 +24,8 @@
  */
 #include <windows.h>
 #include <string.h>
+#include <float.h>
+#include <stdio.h>
 
 /* ---- NVIDIA real loader -------------------------------------------------- */
 
@@ -34,9 +36,10 @@ static const char *g_names[10] = {
     "NxReleasePhysicsSDK"};
 static FARPROC g_fn[10];
 static HMODULE g_real;
-static volatile LONG g_initDone;
+static INIT_ONCE g_once = INIT_ONCE_STATIC_INIT;
 
 static void LogLine(const char *msg);
+static void StartLog(void);
 
 static HMODULE LoadRealLoader(void)
 {
@@ -56,11 +59,11 @@ static HMODULE LoadRealLoader(void)
     return NULL;
 }
 
-static void __cdecl EnsureInit(void)
+static BOOL CALLBACK Initialize(PINIT_ONCE once, void *arg, void **context)
 {
     int i;
-    if (g_initDone)
-        return;
+    (void)once; (void)arg; (void)context;
+    StartLog();
     g_real = LoadRealLoader();
     if (!g_real) {
         LogLine("ERROR: NVIDIA PhysXLoader.dll not found in Program Files\\NVIDIA Corporation\\PhysX\\Common");
@@ -72,7 +75,12 @@ static void __cdecl EnsureInit(void)
     }
     for (i = 0; i < 10; i++)
         g_fn[i] = GetProcAddress(g_real, g_names[i]);
-    InterlockedExchange(&g_initDone, 1);
+    return TRUE;
+}
+
+static void __cdecl EnsureInit(void)
+{
+    InitOnceExecuteOnce(&g_once, Initialize, NULL, NULL);
 }
 
 /* Exports other than NxCreatePhysicsSDK jump straight to the real loader. */
@@ -96,24 +104,40 @@ FORWARD(NxReleasePhysicsSDK, 9)
 /* ---- logging -------------------------------------------------------------- */
 
 static char g_logPath[MAX_PATH];
+static HANDLE g_log = INVALID_HANDLE_VALUE;
+static void *g_exceptionHandler;
+
+static void StartLog(void)
+{
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!g_logPath[0]) return;
+    /* Keep the log small: past 1 MB, the old one becomes PhysXFluidFix.previous.log. */
+    if (GetFileAttributesExA(g_logPath, GetFileExInfoStandard, &info) &&
+        (info.nFileSizeHigh || info.nFileSizeLow > 1024 * 1024)) {
+        char prev[MAX_PATH];
+        size_t n = strlen(g_logPath);
+        if (n > 4 && n + sizeof(".previous") < MAX_PATH) {
+            memcpy(prev, g_logPath, n - 4);
+            strcpy(prev + n - 4, ".previous.log");
+            MoveFileExA(g_logPath, prev, MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+    g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc1) ----");
+}
 
 static void LogLine(const char *msg)
 {
-    HANDLE f;
     DWORD w;
     SYSTEMTIME t;
     char buf[512];
-    if (!g_logPath[0])
-        return;
-    f = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE)
+    if (g_log == INVALID_HANDLE_VALUE)
         return;
     GetLocalTime(&t);
     wsprintfA(buf, "%04d-%02d-%02d %02d:%02d:%02d  %s\r\n", t.wYear, t.wMonth, t.wDay, t.wHour,
               t.wMinute, t.wSecond, msg);
-    WriteFile(f, buf, (DWORD)strlen(buf), &w, NULL);
-    CloseHandle(f);
+    WriteFile(g_log, buf, (DWORD)strlen(buf), &w, NULL);
 }
 
 /* ---- PhysX 2.7.3 layout (verified against Cryostasis + PhysXCore 2.7.3) ---- */
@@ -121,7 +145,6 @@ static void LogLine(const char *msg)
 #define VT_SDK_CREATESCENE        0x010
 #define VT_SCENE_CREATECOMPARTMENT 0x050
 #define VT_SCENE_CREATEFLUID      0x1a0
-#define VT_SCENE_RELEASEFLUID     0x1a4
 #define VT_COMPARTMENT_SETTIMING  0x018
 
 #define FLUIDDESC_SIZE            0x140
@@ -137,204 +160,367 @@ typedef void *(__fastcall *PFN_Method1)(void *self, void *edx, const void *arg);
 typedef void(__fastcall *PFN_SetTiming)(void *self, void *edx, float maxTimestep, unsigned maxIter, unsigned method);
 typedef void *(__cdecl *PFN_CreateSDK)(unsigned ver, void *alloc, void *out, const void *desc, void *err);
 
-static PFN_Method1 g_origCreateScene;
-static PFN_Method1 g_origCreateFluid;
-static PFN_Method1 g_origReleaseFluid;
+/* Checked against the x86 2.7.3.57 runtime. Check both image and method
+ * addresses before touching any vtable. A reloaded DLL may have the same base. */
+#define VT_SDK_RELEASESCENE       0x014
+#define VT_SCENE_COUNT            0x1a8
+#define VT_SCENE_FLUIDS           0x1ac
+#define VT_FLUID_WRITEDATA        0x030
+#define GPU_LIMIT                 16
+typedef void (__fastcall *ReleaseScene)(void *, void *, void *);
+typedef unsigned (__fastcall *GetCount)(void *, void *);
+typedef void **(__fastcall *GetFluids)(void *, void *);
+typedef float (__fastcall *GetFloat)(void *, void *);
+typedef void (__fastcall *SetFloat)(void *, void *, float);
+typedef struct { unsigned *count; unsigned unused[15]; } ParticleData;
+typedef ParticleData *(__fastcall *GetWriteData)(void *, void *, ParticleData *);
+static PFN_Method1 g_origCreateScene, g_origCreateFluid;
+static ReleaseScene g_origReleaseScene;
+static BYTE *g_core;
+static BOOL g_profile, g_compare, g_predict;
+static SRWLOCK g_lock = SRWLOCK_INIT;
 
-/* live fluid tracking, for the log */
-#define MAX_TRACKED 512
-static void *g_cpuFluidList[MAX_TRACKED];
-static LONG g_liveGpu, g_liveCpu, g_peakGpu;
-
-static void *g_cpuScene;       /* scene that owns g_cpuCompartment */
-static void *g_cpuCompartment; /* CPU fluid compartment for overflow fluids */
-static LONG g_gpuFluids, g_cpuFluids;
-
-static int PatchVtableSlot(void *obj, unsigned off, void *hook, void **orig)
+static void **Slot(void *obj, unsigned off)
 {
-    void **slot = (void **)(*(char **)obj + off);
+    return (void **)(*(BYTE **)obj + off);
+}
+
+static BOOL Matches(void *obj, unsigned off, unsigned rva, void *hook)
+{
+    void *fn = *Slot(obj, off);
+    return fn == g_core + rva || (hook && fn == hook);
+}
+
+/* Called under g_lock. Original is published before making the hook callable. */
+static BOOL Patch(void *obj, unsigned off, unsigned rva, void *hook, void **orig)
+{
+    void **slot = Slot(obj, off);
     DWORD old;
-    if (*slot == hook)
-        return 1; /* this vtable is already hooked; *orig belongs to it */
-    if (!VirtualProtect(slot, sizeof(void *), PAGE_EXECUTE_READWRITE, &old))
-        return 0;
-    /* Always take the original from the vtable being patched: PhysXCore.dll can be
-       unloaded and reloaded (at another address) when the game recreates the SDK. */
+    if (*slot == hook) return *orig == g_core + rva;
+    if (*slot != g_core + rva || !VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old))
+        return FALSE;
     *orig = *slot;
-    *slot = hook;
-    VirtualProtect(slot, sizeof(void *), old, &old);
-    FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void *));
-    return 1;
+    InterlockedExchangePointer(slot, hook);
+    VirtualProtect(slot, sizeof(*slot), old, &old);
+    return TRUE;
 }
 
-static void *GetCpuCompartment(void *scene)
-{
-    unsigned desc[7];
-    PFN_Method1 createCompartment;
-    void *comp;
-    if (g_cpuScene == scene && g_cpuCompartment)
-        return g_cpuCompartment;
+/* The runtime's getters read the current scalar directly. This also handles
+ * external changes, ignored writes, resets and recycled object addresses.
+ * Response has a reversed setter/getter order. Zero is legal for response
+ * and damping. Leave NaNs and infinities to the original implementation. */
+enum Domain { POSITIVE, NONNEGATIVE, UNIT_INTERVAL };
+typedef struct {
+    const char *name;
+    unsigned setOff, setRva, getOff, getRva;
+    enum Domain range;
+    SetFloat hook, original;
+    volatile LONG invalid, same, forwarded;
+} Property;
 
-    /* NxCompartmentDesc: type, deviceCode, gridHashCellSize, gridHashTablePower,
-       flags, threadMask, timeScale - same as the game's GPU fluid compartment,
-       but on the CPU. */
-    desc[0] = NX_SCT_FLUID;
-    desc[1] = NX_DC_CPU;
-    *(float *)&desc[2] = 100.0f;
-    desc[3] = 8;
-    desc[4] = 8;
-    desc[5] = 0;
-    *(float *)&desc[6] = 1.0f;
-    createCompartment = *(PFN_Method1 *)(*(char **)scene + VT_SCENE_CREATECOMPARTMENT);
-    comp = createCompartment(scene, NULL, desc);
-    if (comp) {
-        /* match the game's fluid compartment timing: setTiming(0.04, 1, NX_TIMESTEP_FIXED) */
-        PFN_SetTiming setTiming = *(PFN_SetTiming *)(*(char **)comp + VT_COMPARTMENT_SETTIMING);
-        setTiming(comp, NULL, 0.04f, 1, 0);
-        LogLine("Created CPU fluid compartment for fluids beyond the 16-fluid GPU limit");
-    } else {
-        LogLine("ERROR: could not create CPU fluid compartment");
+static void Filter(unsigned i, void *fluid, void *edx, float value);
+#define SETTER(name, i) static void __fastcall name(void *f, void *d, float v) { Filter(i, f, d, v); }
+SETTER(Stiffness, 0)
+SETTER(Viscosity, 1)
+SETTER(Damping, 2)
+SETTER(StaticRest, 3)
+SETTER(StaticAdhesion, 4)
+SETTER(DynamicRest, 5)
+SETTER(DynamicAdhesion, 6)
+SETTER(Response, 7)
+static Property g_props[] = {
+    {"stiffness",       0x64, 0xfb1b0, 0x60, 0xfb1a0, POSITIVE, Stiffness},
+    {"viscosity",       0x6c, 0xfb2e0, 0x68, 0xfb2d0, POSITIVE, Viscosity},
+    {"damping",         0x74, 0xfb410, 0x70, 0xfb400, NONNEGATIVE, Damping},
+    {"staticRest",      0x94, 0xfb650, 0x90, 0xfb640, UNIT_INTERVAL, StaticRest},
+    {"staticAdhesion",  0x9c, 0xfb790, 0x98, 0xfb780, UNIT_INTERVAL, StaticAdhesion},
+    {"dynamicRest",     0xac, 0xfb8d0, 0xa8, 0xfb8c0, UNIT_INTERVAL, DynamicRest},
+    {"dynamicAdhesion", 0xb4, 0xfba10, 0xb0, 0xfba00, UNIT_INTERVAL, DynamicAdhesion},
+    {"response",        0xc0, 0xfbb40, 0xc4, 0xfbc60, NONNEGATIVE, Response}
+};
+
+static void Filter(unsigned i, void *fluid, void *edx, float value)
+{
+    Property *p = &g_props[i];
+    if (_finite(value)) {
+        if (value < 0 || (p->range == POSITIVE && value == 0) ||
+            (p->range == UNIT_INTERVAL && value > 1)) {
+            InterlockedIncrement(&p->invalid);
+            return;
+        }
+        if (g_compare && ((GetFloat)*Slot(fluid, p->getOff))(fluid, NULL) == value) {
+            if (g_profile) InterlockedIncrement(&p->same);
+            return;
+        }
     }
-    g_cpuScene = scene;
-    g_cpuCompartment = comp;
-    return comp;
+    if (g_profile) InterlockedIncrement(&p->forwarded);
+    p->original(fluid, edx, value);
 }
 
-/* ---- NxFluid::setViscosity filter ------------------------------------------
- * The game re-applies each fluid emitter's viscosity continuously. Spark effects
- * use viscosity 0, which PhysX rejects every time ("Viscosity needs to be positive,
- * NxFluid::setViscosity() ignored") after formatting an error and calling the
- * game's error handler - thousands of times per second when many sparks are on
- * screen, which causes stutter. Dropping those calls here gives exactly the same
- * simulation result (PhysX ignores them anyway) without the error path. */
-#define VT_FLUID_SETVISCOSITY     0x06c
-#define RVA_SETVISCOSITY_273      0xfb2e0 /* PhysXCore.dll 2.7.3.57 */
-
-typedef void(__fastcall *PFN_SetFloat)(void *self, void *edx, float v);
-static PFN_SetFloat g_origSetViscosity;
-static void *g_fluidVtableHooked;
-static LONG g_viscositySkipped;
-
-static void __fastcall Hook_SetViscosity(void *fluid, void *edx, float v)
+static BOOL HookProperties(void *fluid)
 {
-    if (!(v > 0.0f)) { /* PhysX would reject it: skip the error report */
-        g_viscositySkipped++;
-        return;
+    unsigned i;
+    BOOL ok = TRUE;
+    if (*(BYTE **)fluid != g_core + 0x2afe0c) return FALSE;
+    AcquireSRWLockExclusive(&g_lock);
+    for (i = 0; i < ARRAYSIZE(g_props); ++i) {
+        Property *p = &g_props[i];
+        if (!Matches(fluid, p->getOff, p->getRva, NULL) ||
+            !Patch(fluid, p->setOff, p->setRva, p->hook, (void **)&p->original))
+            ok = FALSE;
     }
-    g_origSetViscosity(fluid, edx, v);
+    ReleaseSRWLockExclusive(&g_lock);
+    return ok;
 }
 
-static void HookFluidVtable(void *fluid)
+/* PhysX serializes scene modifications in this game. The registry lock only
+ * covers registration and lookup, never calls back into the physics engine. */
+typedef struct SceneState {
+    struct SceneState *next;
+    void *scene, *cpu, *fullCompartment;
+    BOOL confirmed;
+    unsigned peak, peakGpu, fallbacks, predicted, retries, failed, unknown, created;
+    unsigned samples, peakParticles, peakEmpty, missing;
+    LONGLONG worstTicks;
+} SceneState;
+static SceneState *g_scenes;
+
+static SceneState *FindScene(void *scene)
 {
-    void *vt = *(void **)fluid, *fn;
-    HMODULE core;
-    if (vt == g_fluidVtableHooked)
-        return;
-    g_fluidVtableHooked = vt;
-    fn = *(void **)((char *)vt + VT_FLUID_SETVISCOSITY);
-    core = GetModuleHandleA("PhysXCore.dll");
-    if (fn == (void *)Hook_SetViscosity)
-        return;
-    if (!core || (char *)fn - (char *)core != RVA_SETVISCOSITY_273) {
-        LogLine("setViscosity filter not installed (unexpected PhysXCore build)");
-        return;
+    SceneState *s;
+    AcquireSRWLockShared(&g_lock);
+    for (s = g_scenes; s && s->scene != scene; s = s->next) {}
+    ReleaseSRWLockShared(&g_lock);
+    return s;
+}
+
+static void Summary(const SceneState *s)
+{
+    char msg[384];
+    unsigned i;
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    sprintf_s(msg, sizeof(msg),
+        "Scene %p created=%u peakLive=%u peakGPU=%u CPUfallback=%u predictedOK=%u "
+        "GPUretries=%u failed=%u unclassifiedHWFailures=%u invalidViscosityTotal=%ld",
+        s->scene, s->created, s->peak, s->peakGpu, s->fallbacks, s->predicted,
+        s->retries, s->failed, s->unknown, g_props[1].invalid);
+    LogLine(msg);
+    if (!g_profile || !s->created) return;
+    sprintf_s(msg, sizeof(msg),
+        "Creation samples=%u peakReportedParticles=%u peakEmpty=%u missingCounts=%u worstCreateUs=%lld",
+        s->samples, s->peakParticles, s->peakEmpty, s->missing, s->worstTicks * 1000000 / freq.QuadPart);
+    LogLine(msg);
+    for (i = 0; i < ARRAYSIZE(g_props); ++i) {
+        Property *p = &g_props[i];
+        sprintf_s(msg, sizeof(msg), "Process totals %s invalid=%ld unchanged=%ld forwarded=%ld",
+                  p->name, p->invalid, p->same, p->forwarded);
+        LogLine(msg);
     }
-    if (PatchVtableSlot(fluid, VT_FLUID_SETVISCOSITY, (void *)Hook_SetViscosity, (void **)&g_origSetViscosity))
-        LogLine("setViscosity filter installed (drops viscosity <= 0 that PhysX rejects)");
+}
+
+static void ForgetScene(void *scene)
+{
+    SceneState **link, *s;
+    AcquireSRWLockExclusive(&g_lock);
+    for (link = &g_scenes; *link && (*link)->scene != scene; link = &(*link)->next) {}
+    s = *link;
+    if (s) *link = s->next;
+    ReleaseSRWLockExclusive(&g_lock);
+    if (s) {
+        Summary(s);
+        HeapFree(GetProcessHeap(), 0, s);
+    }
+}
+
+/* Ask the live scene at creation time. No shadow release list, no capacity
+ * ceiling, and a released GPU slot is available on the very next request.
+ * Count only the verified GPU backend, never just a descriptor's request bit. */
+static unsigned Snapshot(SceneState *s)
+{
+    void *scene = s->scene;
+    unsigned n = ((GetCount)*Slot(scene, VT_SCENE_COUNT))(scene, NULL);
+    void **list = ((GetFluids)*Slot(scene, VT_SCENE_FLUIDS))(scene, NULL);
+    unsigned i, gpu = 0, empty = 0, particles = 0;
+    for (i = 0; i < n && list; ++i) {
+        void *fluid = list[i], *backend;
+        if (!fluid || *(BYTE **)fluid != g_core + 0x2afe0c) continue;
+        backend = *(void **)((BYTE *)fluid + 0x14);
+        if (backend && *(BYTE **)backend == g_core + 0x2c3734) ++gpu;
+        if (g_profile && Matches(fluid, VT_FLUID_WRITEDATA, 0xfacb0, NULL)) {
+            ParticleData data = {0};
+            ((GetWriteData)*Slot(fluid, VT_FLUID_WRITEDATA))(fluid, NULL, &data);
+            if (!data.count) ++s->missing;
+            else if (*data.count == 0) ++empty;
+            else particles += *data.count;
+        }
+    }
+    s->peak = max(s->peak, n);
+    s->peakGpu = max(s->peakGpu, gpu);
+    if (g_profile) {
+        ++s->samples;
+        s->peakEmpty = max(s->peakEmpty, empty);
+        s->peakParticles = max(s->peakParticles, particles);
+    }
+    return gpu;
+}
+
+static void *TryCPU(SceneState *s, const void *desc)
+{
+    unsigned copy[FLUIDDESC_SIZE / 4];
+    if (!s->cpu) {
+        unsigned cd[7] = {NX_SCT_FLUID, NX_DC_CPU, 0x42c80000, 8, 8, 0, 0x3f800000};
+        PFN_Method1 create = (PFN_Method1)*Slot(s->scene, VT_SCENE_CREATECOMPARTMENT);
+        void *comp = create(s->scene, NULL, cd);
+        if (!comp || !Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, NULL)) return NULL;
+        ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, 0);
+        s->cpu = comp;
+    }
+    memcpy(copy, desc, sizeof(copy));
+    copy[FLUIDDESC_FLAGS / 4] &= ~NX_FF_HARDWARE;
+    copy[FLUIDDESC_COMPARTMENT / 4] = (unsigned)s->cpu;
+    return g_origCreateFluid(s->scene, NULL, copy);
 }
 
 static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *desc)
 {
-    unsigned char copy[FLUIDDESC_SIZE];
-    unsigned flags;
-    void *fluid = g_origCreateFluid(scene, edx, desc);
-    if (fluid || !desc) {
+    SceneState *s = FindScene(scene);
+    const unsigned *d = desc;
+    void *fluid = NULL, *comp;
+    unsigned gpu;
+    BOOL hardware, predict;
+    LARGE_INTEGER start, end;
+    if (!s || !desc) return g_origCreateFluid(scene, edx, desc);
+    if (g_profile) QueryPerformanceCounter(&start);
+    hardware = (d[FLUIDDESC_FLAGS / 4] & NX_FF_HARDWARE) != 0;
+    comp = (void *)d[FLUIDDESC_COMPARTMENT / 4];
+    gpu = Snapshot(s);
+    predict = hardware && g_predict && s->confirmed && gpu == GPU_LIMIT && comp == s->fullCompartment;
+    if (predict) {
+        fluid = TryCPU(s, desc);
         if (fluid) {
-            HookFluidVtable(fluid);
-            InterlockedIncrement(&g_gpuFluids);
-            if (++g_liveGpu > g_peakGpu) {
-                char msg[96];
-                g_peakGpu = g_liveGpu;
-                wsprintfA(msg, "New peak of live fluids on GPU: %ld (limit 16)", g_peakGpu);
-                LogLine(msg);
+            ++s->predicted;
+            ++s->fallbacks;
+        } else {
+            ++s->retries;
+            s->confirmed = FALSE;
+        }
+    }
+    if (!fluid) {
+        fluid = g_origCreateFluid(scene, edx, desc);
+        if (!fluid && hardware && !predict) {
+            /* Preserve v1's recovery for any rejected hardware request. Only
+             * infer saturation after a successful retry at the verified cap. */
+            if (gpu != GPU_LIMIT) ++s->unknown;
+            fluid = TryCPU(s, desc);
+            if (fluid) {
+                if (gpu == GPU_LIMIT) {
+                    s->confirmed = TRUE;
+                    s->fullCompartment = comp;
+                }
+                if (++s->fallbacks == 1)
+                    LogLine(gpu == GPU_LIMIT ? "First CPU fallback at 16 live GPU fluids"
+                                             : "CPU fallback after unclassified hardware rejection");
             }
         }
-        return fluid;
     }
-
-    flags = *(const unsigned *)((const char *)desc + FLUIDDESC_FLAGS);
-    if (!(flags & NX_FF_HARDWARE))
-        return NULL; /* software fluid failed for some other reason: leave it to the game */
-
-    memcpy(copy, desc, FLUIDDESC_SIZE);
-    *(unsigned *)(copy + FLUIDDESC_FLAGS) = flags & ~NX_FF_HARDWARE;
-    *(void **)(copy + FLUIDDESC_COMPARTMENT) = GetCpuCompartment(scene);
-    if (!*(void **)(copy + FLUIDDESC_COMPARTMENT))
-        return NULL;
-
-    fluid = g_origCreateFluid(scene, edx, copy);
     if (fluid) {
-        int i;
-        HookFluidVtable(fluid);
-        for (i = 0; i < MAX_TRACKED; i++)
-            if (!g_cpuFluidList[i]) { g_cpuFluidList[i] = fluid; break; }
-        g_liveCpu++;
+        if (!HookProperties(fluid) && !s->created) LogLine("Some fluid setters unavailable");
+        ++s->created;
+        {
+            unsigned live = ((GetCount)*Slot(scene, VT_SCENE_COUNT))(scene, NULL);
+            s->peak = max(s->peak, live);
+        }
+        if (*(BYTE **)fluid == g_core + 0x2afe0c) {
+            void *backend = *(void **)((BYTE *)fluid + 0x14);
+            if (backend && *(BYTE **)backend == g_core + 0x2c3734)
+                s->peakGpu = max(s->peakGpu, gpu + 1);
+        }
+    } else {
+        ++s->failed;
+        LogLine("ERROR: fluid creation failed");
     }
-    {
-        char msg[160];
-        LONG n = fluid ? InterlockedIncrement(&g_cpuFluids) : g_cpuFluids;
-        wsprintfA(msg, "GPU fluid limit reached: fluid created on CPU instead (%s, CPU overflow fluids so far: %ld)",
-                  fluid ? "ok" : "FAILED", n);
-        LogLine(msg);
+    if (g_profile) {
+        QueryPerformanceCounter(&end);
+        s->worstTicks = max(s->worstTicks, end.QuadPart - start.QuadPart);
     }
     return fluid;
 }
 
-static void *__fastcall Hook_ReleaseFluid(void *scene, void *edx, const void *fluid)
+static void __fastcall Hook_ReleaseScene(void *sdk, void *edx, void *scene)
 {
-    int i, cpu = 0;
-    if (fluid) {
-        for (i = 0; i < MAX_TRACKED; i++)
-            if (g_cpuFluidList[i] == fluid) { g_cpuFluidList[i] = NULL; cpu = 1; break; }
-        if (cpu) g_liveCpu--; else if (g_liveGpu > 0) g_liveGpu--;
-    }
-    return g_origReleaseFluid(scene, edx, fluid);
+    ForgetScene(scene);
+    g_origReleaseScene(sdk, edx, scene);
 }
 
 static void *__fastcall Hook_CreateScene(void *sdk, void *edx, const void *desc)
 {
     void *scene = g_origCreateScene(sdk, edx, desc);
-    char msg[128];
-    wsprintfA(msg, "createScene -> %p (invalid setViscosity calls dropped so far: %ld)", scene, g_viscositySkipped);
-    LogLine(msg);
-    if (scene) {
-        int i;
-        /* a new scene starts with no fluids */
-        g_liveGpu = g_liveCpu = 0;
-        for (i = 0; i < MAX_TRACKED; i++) g_cpuFluidList[i] = NULL;
-        g_cpuScene = NULL;
-        g_cpuCompartment = NULL;
-        if (PatchVtableSlot(scene, VT_SCENE_CREATEFLUID, (void *)Hook_CreateFluid, (void **)&g_origCreateFluid) &&
-            PatchVtableSlot(scene, VT_SCENE_RELEASEFLUID, (void *)Hook_ReleaseFluid, (void **)&g_origReleaseFluid))
-            LogLine("Scene created: createFluid hook installed");
-        else
-            LogLine("ERROR: could not hook createFluid/releaseFluid");
+    SceneState *s;
+    if (!scene) return NULL;
+    ForgetScene(scene);
+    if (*(BYTE **)scene != g_core + 0x2b9a44 ||
+        !Matches(scene, VT_SCENE_COUNT, 0x13cee0, NULL) ||
+        !Matches(scene, VT_SCENE_FLUIDS, 0x13cef0, NULL) ||
+        !Matches(scene, VT_SCENE_CREATECOMPARTMENT, 0x139280, NULL)) {
+        LogLine("Unknown scene layout, forwarding unchanged");
+        return scene;
     }
+    s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
+    if (!s) return scene;
+    s->scene = scene;
+    AcquireSRWLockExclusive(&g_lock);
+    if (Patch(scene, VT_SCENE_CREATEFLUID, 0x141600, Hook_CreateFluid, (void **)&g_origCreateFluid)) {
+        s->next = g_scenes;
+        g_scenes = s;
+    } else {
+        HeapFree(GetProcessHeap(), 0, s);
+        LogLine("ERROR: unknown createFluid slot");
+    }
+    ReleaseSRWLockExclusive(&g_lock);
     return scene;
 }
 
-/* Exported as NxCreatePhysicsSDK */
+static BOOL Enabled(const char *name, BOOL def)
+{
+    char value[2];
+    if (GetEnvironmentVariableA(name, value, sizeof(value)) != 1) return def;
+    return *value == '1' ? TRUE : *value == '0' ? FALSE : def;
+}
+
+static BOOL Supported(BYTE *module)
+{
+    IMAGE_NT_HEADERS *nt;
+    if (!module) return FALSE;
+    nt = (IMAGE_NT_HEADERS *)(module + ((IMAGE_DOS_HEADER *)module)->e_lfanew);
+    return nt->FileHeader.TimeDateStamp == 0x60ed964e &&
+           nt->OptionalHeader.SizeOfImage == 0x528000;
+}
+
 void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, const void *desc, void *err)
 {
     void *sdk;
-    char msg[96];
+    BYTE *core;
+    BOOL ok;
+    char msg[128];
     EnsureInit();
     sdk = ((PFN_CreateSDK)g_fn[1])(ver, alloc, out, desc, err);
-    wsprintfA(msg, "NxCreatePhysicsSDK(version %08x) -> %s, PhysXCore.dll at %p", ver, sdk ? "ok" : "failed",
-              (void *)GetModuleHandleA("PhysXCore.dll"));
+    core = (BYTE *)GetModuleHandleA("PhysXCore.dll");
+    if (!sdk || ver != 0x02070300 || !Supported(core) || *(BYTE **)sdk != core + 0x2b6d04) {
+        LogLine("SDK unavailable or unverified build, bypassing PhysX fixes");
+        return sdk;
+    }
+    AcquireSRWLockExclusive(&g_lock);
+    g_core = core;
+    g_profile = Enabled("CRYO_PHYSX_PROFILE", FALSE);
+    g_compare = Enabled("CRYO_PHYSX_COMPARE", TRUE);
+    g_predict = Enabled("CRYO_PHYSX_PREDICT", TRUE);
+    ok = Patch(sdk, VT_SDK_RELEASESCENE, 0x12f080, Hook_ReleaseScene, (void **)&g_origReleaseScene) &&
+         Patch(sdk, VT_SDK_CREATESCENE, 0x130810, Hook_CreateScene, (void **)&g_origCreateScene);
+    ReleaseSRWLockExclusive(&g_lock);
+    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d profile=%d",
+              ok, g_compare, g_predict, g_profile);
     LogLine(msg);
-    if (sdk && !PatchVtableSlot(sdk, VT_SDK_CREATESCENE, (void *)Hook_CreateScene, (void **)&g_origCreateScene))
-        LogLine("ERROR: could not hook createScene");
     return sdk;
 }
 
@@ -369,13 +555,20 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         char *slash;
-        DisableThreadLibraryCalls(inst);
-        if (GetModuleFileNameA(inst, g_logPath, MAX_PATH) && (slash = strrchr(g_logPath, '\\')) != NULL)
-            strcpy(slash + 1, "PhysXFluidFix.log");
+        DWORD len = GetModuleFileNameA(inst, g_logPath, MAX_PATH);
+        if (len && len < MAX_PATH && (slash = strrchr(g_logPath, '\\')) != NULL &&
+            (slash + 1 - g_logPath) + sizeof("PhysXFluidFix.log") <= MAX_PATH)
+            memcpy(slash + 1, "PhysXFluidFix.log", sizeof("PhysXFluidFix.log"));
         else
             g_logPath[0] = 0;
-        AddVectoredExceptionHandler(1, ExceptionLogger);
-        LogLine("---- game started (Cryostasis PhysX Fix 1.0.0) ----");
+        g_exceptionHandler = AddVectoredExceptionHandler(1, ExceptionLogger);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        /* Scenes the game never released (normal exit): write their summaries. On
+         * process exit (reserved != NULL) other threads are already gone, so no lock. */
+        SceneState *s;
+        for (s = g_scenes; s; s = s->next) Summary(s);
+        if (g_exceptionHandler) RemoveVectoredExceptionHandler(g_exceptionHandler);
+        if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
     }
     (void)reserved;
     return TRUE;
