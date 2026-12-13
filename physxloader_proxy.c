@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc9) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc10) ----");
 }
 
 static void LogLine(const char *msg)
@@ -834,12 +834,13 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
      * In the Chronos fight PhysX failed an internal allocation (CpuHeapMalloc in
      * PxgMirrored.h) and crashed 13-15 s after a 3rd compartment at 2 GB and a
      * 4th at 4 GB, with free address space left. Two compartments held up in
-     * both, so the default is one extra with 4 GB (32 GPU fluids), none with 2 GB.
-     * CRYO_PHYSX_MULTIGPU=0-3 sets the number of extra compartments. */
+     * both. The extra GPU fluids gave no measurable fps gain in either run (the
+     * Chronos slowdown starts at 9-15 fluids, before any overflow), so the default
+     * is none: overflow goes to the CPU. CRYO_PHYSX_MULTIGPU=1-3 opts in. */
     {
         char value[4];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", value, sizeof(value));
-        g_multiGpu = AddressLimit() > 0x80000000u ? 1 : 0;
+        g_multiGpu = 0;
         if (n == 1 && *value >= '0' && *value <= '3') g_multiGpu = *value - '0';
     }
     {

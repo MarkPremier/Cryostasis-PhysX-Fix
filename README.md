@@ -42,10 +42,10 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
    PhysX failed an internal allocation (`CpuHeapMalloc` in `PxgMirrored.h`, written to the
    game's `memory_failure_log.txt`) and crashed 13–15 seconds after a third compartment
    with 2 GB, and after a fourth with 4 GB, while address space was still free. Two
-   compartments held up in both. So with 4 GB (the large-address-aware flag on
-   `Cryostasis.exe`) the proxy adds one extra GPU compartment, 32 GPU fluids before the
-   CPU; with 2 GB, which includes the Steam exe, whose DRM refuses that flag, it adds none.
-   The log's first line shows `multigpu=` and the address space.
+   compartments held up in both. The extra GPU fluids gave no measurable frame-rate gain
+   (the Chronos slowdown starts at 9–15 fluids, before any overflow), so by default the
+   proxy adds none and overflow goes to the CPU. `CRYO_PHYSX_MULTIGPU=1` opts in to one
+   extra compartment. The log's first line shows `multigpu=` and the address space.
 
 2. **Stutter fix.** The game re-applies each spark fluid's whole physics setup (stiffness,
    viscosity, damping, restitution, adhesion, collision response) for every particle it
@@ -120,7 +120,7 @@ That's useful for bug reports.
 |---|---|---|
 | `CRYO_PHYSX_COMPARE` | 1 | Skip setter calls that don't change the value. `0` forwards them. |
 | `CRYO_PHYSX_PREDICT` | 1 | Skip compartments already holding 16 GPU fluids. `0` tries each one in turn. |
-| `CRYO_PHYSX_MULTIGPU` | 1 with 4 GB, else 0 | Number of extra GPU compartments (16 fluids each) before the CPU, `0`–`3`. Above the default, PhysX can crash in long effect-heavy fights. |
+| `CRYO_PHYSX_MULTIGPU` | 0 | Number of extra GPU compartments (16 fluids each) before the CPU, `0`–`3`. Above the default, PhysX can crash in long effect-heavy fights. |
 | `CRYO_PHYSX_PROFILE` | 0 | `1` adds per-setter counts, particle counts and creation timings to the log. |
 | `CRYO_PHYSX_STEP` | fluids at 60 | `0` keeps the game's own fluid timing (25 Hz). A rate in Hz (30–240) uses that rate for fluids and also splits any coarser scene step. |
 
