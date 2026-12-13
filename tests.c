@@ -171,6 +171,7 @@ static void Smoke(void)
     if (!GetEnvironmentVariableA("CRYO_PHYSX_PROFILE", NULL, 0))
         SetEnvironmentVariableA("CRYO_PHYSX_PROFILE", "1");
     SetEnvironmentVariableA("CRYO_PHYSX_STEP", NULL);   /* default: 60 Hz fluids only */
+    SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", "1"); /* opt-in extra GPU compartments */
     sdk = create(0x02070300, NULL, NULL, sdkDesc, &error);
     printf("SDK %p error %u\n", sdk, error);
     assert(sdk);
@@ -266,6 +267,7 @@ static void Smoke(void)
         ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
         release(sdk);
         SetEnvironmentVariableA("CRYO_PHYSX_STEP", "0");    /* off: game timing everywhere */
+        SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", NULL); /* default: no extra GPU compartments */
         again = create(0x02070300, NULL, NULL, sdkDesc, &error);
         assert(again == sdk);
         scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
@@ -273,8 +275,23 @@ static void Smoke(void)
         Timing(scene, VT_SCENE_GETTIMING, 0.04f, 1, NX_TIMESTEP_FIXED);
         comp = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATECOMPARTMENT))(scene, NULL, cd);
         if (comp) {
+            static unsigned n17[17];
+            static float p17[17][128][3];
+            void *f17[17];
+            unsigned k;
             ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
             Timing(comp, VT_COMPARTMENT_GETTIMING, 0.04f, 1, NX_TIMESTEP_FIXED);
+            /* By default the 17th fluid goes to the CPU, not an extra GPU compartment. */
+            fd[FLUIDDESC_FLAGS/4] |= NX_FF_HARDWARE;
+            fd[FLUIDDESC_COMPARTMENT/4] = (unsigned)comp;
+            for (k = 0; k < 17; ++k) {
+                fd[0xb4/4] = (unsigned)&n17[k];
+                fd[0xb8/4] = (unsigned)p17[k];
+                f17[k] = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATEFLUID))(scene, NULL, fd);
+                assert(f17[k] && IsGpu(f17[k]) == (k < 16));
+            }
+            for (k = 0; k < 17; ++k) ((ReleaseScene)*Slot(scene, 0x1a4))(scene, NULL, f17[k]);
+            puts("Passed: by default the 17th fluid goes to the CPU");
         }
         ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
         release(sdk);

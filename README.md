@@ -31,12 +31,16 @@ limit, and the long Chronos fight keeps spawning more.
 `PhysXLoader.dll` is a small proxy that the game loads from its own folder. It passes
 every call through to NVIDIA's installed PhysX loader and adds two things:
 
-1. **Fluid overflow, on the GPU first.** It hooks `NxScene::createFluid`. PhysX 2.7.3's
-   16-fluid limit is per fluid compartment, not per scene. When the game's compartment
-   is full, the proxy creates the same fluid, with the same parameters and particle
-   counts, in up to three extra GPU compartments (64 GPU fluids in all) with the same
-   timing. Only after that does it use a CPU fluid compartment. Slots free up again as
-   fluids are released. Nothing is removed or scaled down.
+1. **Fluid overflow fallback.** It hooks `NxScene::createFluid`. If the game's GPU fluid
+   compartment is full (PhysX 2.7.3 allows 16 GPU fluids per compartment), the proxy
+   creates the same fluid, with the same parameters and particle counts, in a CPU fluid
+   compartment with the same timing. Slots free up again as fluids are released.
+   Nothing is removed or scaled down.
+
+   PhysX would also accept more GPU fluids in extra compartments (`CRYO_PHYSX_MULTIGPU=1`,
+   up to 64), but each one keeps its own GPU-side copy of the scene in the game's 2 GB
+   address space. In a long Chronos fight a third GPU compartment ran the game out of
+   memory and it crashed inside PhysX, so this is off by default and experimental.
 2. **Stutter fix.** The game re-applies each spark fluid's whole physics setup (stiffness,
    viscosity, damping, restitution, adhesion, collision response) for every particle it
    adds. Some of the values are invalid: `setViscosity(0)` alone ran about 19,000 times in
@@ -59,8 +63,8 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
 4. **Matching timing for CPU fluids.** Overflow fluids on the CPU step with the same
    timing as the GPU compartment they overflow from.
 5. **No wasted GPU attempts.** The proxy tracks which compartment each live GPU fluid is
-   in, checked against the scene's own fluid list at each request, and skips compartments
-   that already hold 16. A released slot is used again immediately. If an attempt fails
+   in, checked against the scene's own fluid list at each request, and goes straight to
+   the CPU once the compartment holds 16. A released slot is used again immediately. If an attempt fails
    anyway, it moves on to the next compartment and finally the CPU.
 
 The proxy checks the exact PhysX 2.7.3.57 runtime and every method address before it
@@ -97,8 +101,9 @@ ends or the game exits:
 - the physics step the game and its fluid compartment use, and any changes the game makes;
 - how often the game steps physics, and how many PhysX substeps each step runs;
 - every 10 seconds while fluids exist (or the frame rate is low): the frame rate, the worst
-  frame, how long each frame spent in PhysX (`simulate`, `fetchResults`), and the live
-  GPU and CPU fluids, so you can tell whether a slowdown is PhysX;
+  frame, how long each frame spent in PhysX (`simulate`, `fetchResults`), the live GPU
+  and CPU fluids, and the game's address space use, so you can tell whether a slowdown
+  is PhysX;
 - any crash exception addresses.
 
 That's useful for bug reports.
@@ -109,7 +114,7 @@ That's useful for bug reports.
 |---|---|---|
 | `CRYO_PHYSX_COMPARE` | 1 | Skip setter calls that don't change the value. `0` forwards them. |
 | `CRYO_PHYSX_PREDICT` | 1 | Skip compartments already holding 16 GPU fluids. `0` tries each one in turn. |
-| `CRYO_PHYSX_MULTIGPU` | 1 | Overflow into extra GPU compartments before the CPU. `0` goes straight to the CPU as in 1.0.0. |
+| `CRYO_PHYSX_MULTIGPU` | 0 | Experimental, can crash (out of memory): `1` overflows into up to three extra GPU compartments before the CPU. |
 | `CRYO_PHYSX_PROFILE` | 0 | `1` adds per-setter counts, particle counts and creation timings to the log. |
 | `CRYO_PHYSX_STEP` | fluids at 60 | `0` keeps the game's own fluid timing (25 Hz). A rate in Hz (30–240) uses that rate for fluids and also splits any coarser scene step. |
 

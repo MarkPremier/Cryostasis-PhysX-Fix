@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc7) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc8) ----");
 }
 
 static void LogLine(const char *msg)
@@ -449,21 +449,37 @@ static void __fastcall Hook_SetTiming(void *scene, void *edx, float step, unsign
 
 /* Every 10 s while fluids exist or frames are slow: frame rate, worst frame,
  * physics steps, time the game spent in simulate/fetchResults, live fluids. */
+/* The game is 32-bit and not large-address-aware: 2 GB of address space. */
+static void AddressSpace(unsigned *usedMb, unsigned *largestFreeMb)
+{
+    MEMORY_BASIC_INFORMATION m;
+    BYTE *p = (BYTE *)0x10000;
+    SIZE_T used = 0, largest = 0;
+    while ((SIZE_T)p < 0x80000000u && VirtualQuery(p, &m, sizeof(m)) == sizeof(m)) {
+        if (m.State == MEM_FREE) { if (m.RegionSize > largest) largest = m.RegionSize; }
+        else used += m.RegionSize;
+        p = (BYTE *)m.BaseAddress + m.RegionSize;
+    }
+    *usedMb = (unsigned)(used >> 20);
+    *largestFreeMb = (unsigned)(largest >> 20);
+}
+
 static void Timeline(SceneState *s, LONGLONG now)
 {
     double secs = (double)(now - s->winStart) / g_qpf.QuadPart, ms = 1000.0 / g_qpf.QuadPart;
-    unsigned live, gpu;
-    char msg[256];
+    unsigned live, gpu, usedMb, freeMb;
+    char msg[320];
     if (secs < 10) return;
+    AddressSpace(&usedMb, &freeMb);
     live = ((GetCount)*Slot(s->scene, VT_SCENE_COUNT))(s->scene, NULL);
     gpu = Snapshot(s);
     if (live || s->winCalls < secs * 55) {
         sprintf_s(msg, sizeof(msg),
             "  timeline: %.1f fps (worst frame %.0f ms), %.2f PhysX steps/frame, per frame: simulate %.2f ms, "
-            "fetchResults %.2f ms (worst %.0f ms), fluids GPU %u CPU %u",
+            "fetchResults %.2f ms (worst %.0f ms), fluids GPU %u CPU %u, memory %u MB used, largest free %u MB",
             s->winCalls / secs, s->winFrameMax * ms, s->winCalls ? (double)s->winSteps / s->winCalls : 0.0,
             s->winCalls ? s->winSim * ms / s->winCalls : 0.0, s->winCalls ? s->winFetch * ms / s->winCalls : 0.0,
-            s->winFetchMax * ms, gpu, live - gpu);
+            s->winFetchMax * ms, gpu, live - gpu, usedMb, freeMb);
         LogLine(msg);
     }
     s->winStart = now;
@@ -592,12 +608,17 @@ static void *TryExtraGPU(SceneState *s, const void *desc, void *game)
         if (!s->extra[i]) {
             unsigned cd[7] = {NX_SCT_FLUID, NX_DC_GPU_AUTO, 0x42c80000, 8, 8, 0, 0x3f800000};
             void *comp = ((PFN_Method1)*Slot(s->scene, VT_SCENE_CREATECOMPARTMENT))(s->scene, NULL, cd);
-            char msg[96];
+            char msg[160];
             if (!comp || !Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, Hook_CompSetTiming)) return NULL;
             CopyTiming(game, comp);
             s->extra[i] = comp;
             ++s->extras;
-            sprintf_s(msg, sizeof(msg), "Extra GPU fluid compartment %u created (%p)", i + 1, comp);
+            {
+                unsigned usedMb, freeMb;
+                AddressSpace(&usedMb, &freeMb);
+                sprintf_s(msg, sizeof(msg), "Extra GPU fluid compartment %u created (%p), memory %u MB used, largest free %u MB",
+                          i + 1, comp, usedMb, freeMb);
+            }
             LogLine(msg);
         }
         if (g_predict && CountIn(s, s->extra[i]) >= GPU_LIMIT) continue;
@@ -800,7 +821,9 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     g_profile = Enabled("CRYO_PHYSX_PROFILE", FALSE);
     g_compare = Enabled("CRYO_PHYSX_COMPARE", TRUE);
     g_predict = Enabled("CRYO_PHYSX_PREDICT", TRUE);
-    g_multiGpu = Enabled("CRYO_PHYSX_MULTIGPU", TRUE);
+    /* Off by default: in the Chronos fight a third GPU compartment ran the 32-bit
+     * game out of memory (CpuHeapMalloc failure in PhysX's GPU mirroring). */
+    g_multiGpu = Enabled("CRYO_PHYSX_MULTIGPU", FALSE);
     {
         char value[8];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_STEP", value, sizeof(value));
