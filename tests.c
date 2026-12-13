@@ -88,6 +88,14 @@ static void Overflow(void *scene, unsigned *fd)
     static unsigned counts[70];
     static float positions[70][128][3];
     if (!comp) { puts("SKIP: no hardware compartment"); return; }
+    {
+        void *comps[8];
+        unsigned it = 0, n = ((unsigned (__fastcall *)(void *, void *, void **, unsigned, unsigned *))
+                              *Slot(scene, 0x58))(scene, NULL, comps, 8, &it);
+        /* MULTIGPU=3: the CPU and three extra GPU compartments are made right after the game's. */
+        assert(n >= 5 && comps[n - 5] == comp);
+        puts("Passed: with extra GPU compartments on, the fix makes its compartments at load");
+    }
     /* A distinctive GPU compartment timing, which the CPU overflow must copy. */
     ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.01f, 2, NX_TIMESTEP_FIXED);
     fd[FLUIDDESC_FLAGS/4] |= NX_FF_HARDWARE;
@@ -326,7 +334,7 @@ static void Smoke(void)
         ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
         release(sdk);
         SetEnvironmentVariableA("CRYO_PHYSX_STEP", "0");    /* off: game timing everywhere */
-        SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", NULL); /* default: one extra with 256 MB pools */
+        SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", NULL); /* default: no extra GPU compartments */
         again = create(0x02070300, NULL, NULL, sdkDesc, &error);
         assert(again == sdk);
         scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
@@ -340,9 +348,9 @@ static void Smoke(void)
             it = 0;
             after = ((unsigned (__fastcall *)(void *, void *, void **, unsigned, unsigned *))
                      *Slot(scene, 0x58))(scene, NULL, comps, 8, &it);
-            /* No fluid yet: the game's compartment, the CPU one and one extra GPU one. */
-            assert(!comp || after == before + 3);
-            if (comp) puts("Passed: the fix's CPU and extra GPU compartments are made at load, beside the game's");
+            /* Default: nothing extra at load; the CPU compartment comes with the first overflow. */
+            assert(!comp || after == before + 1);
+            if (comp) puts("Passed: by default the fix makes no compartments at load");
         }
         if (comp) {
             static unsigned n17[33];
@@ -351,17 +359,17 @@ static void Smoke(void)
             unsigned k;
             ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
             Timing(comp, VT_COMPARTMENT_GETTIMING, 0.04f, 1, NX_TIMESTEP_FIXED);
-            /* With 256 MB pools, by default fluids 17-32 go to one extra GPU compartment, the 33rd to the CPU. */
+            /* By default the 17th fluid goes to the CPU. */
             fd[FLUIDDESC_FLAGS/4] |= NX_FF_HARDWARE;
             fd[FLUIDDESC_COMPARTMENT/4] = (unsigned)comp;
             for (k = 0; k < 33; ++k) {
                 fd[0xb4/4] = (unsigned)&n17[k];
                 fd[0xb8/4] = (unsigned)p17[k];
                 f17[k] = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATEFLUID))(scene, NULL, fd);
-                assert(f17[k] && IsGpu(f17[k]) == (k < 32));
+                assert(f17[k] && IsGpu(f17[k]) == (k < 16));
             }
             for (k = 0; k < 33; ++k) ((ReleaseScene)*Slot(scene, 0x1a4))(scene, NULL, f17[k]);
-            puts("Passed: with 256 MB pools, by default 32 GPU fluids (one extra compartment), then the CPU");
+            puts("Passed: by default the 17th fluid goes to the CPU");
         }
         ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
         release(sdk);

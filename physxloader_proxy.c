@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc13) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc14) ----");
 }
 
 static void LogLine(const char *msg)
@@ -802,17 +802,19 @@ static BOOL MakeExtra(SceneState *s, unsigned i, const char *when)
     return TRUE;
 }
 
-/* A new compartment while fluids simulate can crash PhysX's GPU thread: in the
- * Chronos fight, creating the CPU compartment beside two GPU ones did (access
- * violation at PhysXCore+27a70b on the simulation thread). So the fix makes its
- * compartments at level load, right after the game makes its GPU fluid
- * compartment, and copies that compartment's timing when each is first used. */
+/* With extra GPU compartments on (opt-in), the fix makes its compartments at
+ * level load, right after the game makes its GPU fluid compartment, and copies
+ * that compartment's timing when each is first used. That did not avoid the
+ * GPU-thread crash (PhysXCore+27a70b) with three fluid compartments. Without
+ * extra GPU compartments, the CPU compartment is made on first overflow, as in
+ * the builds that held up (rc5, rc10, rc11). */
 static void *__fastcall Hook_CreateCompartment(void *scene, void *edx, const void *desc)
 {
     void *comp = g_origCreateCompartment(scene, edx, desc);
     const unsigned *d = desc;
     SceneState *s;
-    if (comp && d && d[0] == NX_SCT_FLUID && d[1] != NX_DC_CPU && (s = FindScene(scene)) != NULL && !s->prepared) {
+    if (comp && d && d[0] == NX_SCT_FLUID && d[1] != NX_DC_CPU && g_multiGpu &&
+        (s = FindScene(scene)) != NULL && !s->prepared) {
         unsigned i;
         char msg[160];
         s->prepared = TRUE;
@@ -1056,8 +1058,16 @@ static BOOL CoreFileSupported(void)
            nt->OptionalHeader.SizeOfImage == 0x528000;
 }
 
+/* CRYO_PHYSX_MULTIGPU: extra GPU compartments, 0-3 (default 0). */
+static unsigned MultiGpuSetting(void)
+{
+    char value[4];
+    DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", value, sizeof(value));
+    return n == 1 && *value >= '0' && *value <= '3' ? (unsigned)(*value - '0') : 0;
+}
+
 /* CRYO_PHYSX_GPUHEAP: pool size in MB (64-512), 0 for PhysX's 128 MB.
- * Default: 256 MB with 4 GB of address space, else unchanged. */
+ * Default: 256 MB when extra GPU compartments are on and the game has 4 GB. */
 static unsigned GpuHeapMb(void)
 {
     char value[8];
@@ -1065,7 +1075,7 @@ static unsigned GpuHeapMb(void)
     unsigned mb = n && n < sizeof(value) ? (unsigned)atoi(value) : ~0u;
     if (n == 1 && *value == '0') return 0;
     if (mb >= 64 && mb <= 512) return mb;
-    return AddressLimit() > 0x80000000u ? 256 : 0;
+    return MultiGpuSetting() && AddressLimit() > 0x80000000u ? 256 : 0;
 }
 
 void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, const void *desc, void *err)
@@ -1105,20 +1115,13 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     g_compare = Enabled("CRYO_PHYSX_COMPARE", TRUE);
     g_predict = Enabled("CRYO_PHYSX_PREDICT", TRUE);
     pool = HookPinnedPool();
-    /* Each GPU compartment takes a large share of a PhysX GPU-mirroring resource.
-     * In the Chronos fight PhysX failed an internal allocation (CpuHeapMalloc in
-     * PxgMirrored.h) and crashed 13-15 s after a 3rd compartment at 2 GB and a
-     * 4th at 4 GB, with free address space left. Two compartments held up in
-     * both. The extra GPU fluids gave no measurable fps gain in either run (the
-     * Chronos slowdown starts at 9-15 fluids, before any overflow). With the pools
-     * enlarged to 256 MB and measured, one extra compartment is the default; with
-     * PhysX's 128 MB, none. CRYO_PHYSX_MULTIGPU=0-3 overrides; the pool guard stays. */
-    {
-        char value[4];
-        DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", value, sizeof(value));
-        g_multiGpu = pool && g_poolSize >= (256u << 20) ? 1 : 0;
-        if (n == 1 && *value >= '0' && *value <= '3') g_multiGpu = *value - '0';
-    }
+    /* Extra GPU compartments are off by default. With PhysX's 128 MB pools they ran
+     * the pinned pool out (CpuHeapMalloc failure, crash at PhysXCore+28f884). With
+     * 256 MB pools the pool held (peak 45 MB), but PhysX's GPU simulation thread
+     * crashed (PhysXCore+27a70b) whenever the CPU overflow compartment and two GPU
+     * compartments were in use together, whether made mid-fight or at load. The one
+     * extra compartment only gained a few fps at the busiest moments. */
+    g_multiGpu = MultiGpuSetting();
     {
         char value[8];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_STEP", value, sizeof(value));
