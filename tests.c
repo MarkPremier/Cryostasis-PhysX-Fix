@@ -84,9 +84,9 @@ static void Overflow(void *scene, unsigned *fd)
     PFN_Method1 create = (PFN_Method1)*Slot(scene, VT_SCENE_CREATEFLUID);
     ReleaseScene drop = (ReleaseScene)*Slot(scene, 0x1a4);
     unsigned i, original[FLUIDDESC_SIZE/4];
-    void *items[24];
-    unsigned counts[24] = {0};
-    float positions[24][128][3];
+    static void *items[70];
+    static unsigned counts[70];
+    static float positions[70][128][3];
     if (!comp) { puts("SKIP: no hardware compartment"); return; }
     /* A distinctive GPU compartment timing, which the CPU overflow must copy. */
     ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.01f, 2, NX_TIMESTEP_FIXED);
@@ -105,9 +105,9 @@ static void Overflow(void *scene, unsigned *fd)
             drop(scene, NULL, items[i]);
             return;
         }
-        assert(IsGpu(items[i]) == (i < 16));
+        assert(IsGpu(items[i]) == (i < 64));   /* 16 in the game's compartment + 3 extra x 16 */
         assert(!memcmp(fd, original, sizeof(original)));
-        if (i == 0 || i == 16) {
+        if (i == 0 || i == 16 || i == 64) {
             unsigned j;
             for (j = 0; j < ARRAYSIZE(g_props); ++j) {
                 Property *p = &g_props[j];
@@ -123,12 +123,12 @@ static void Overflow(void *scene, unsigned *fd)
         /* getCompartmentArray(buffer, size, iterator). The fix's CPU compartment is
          * the newest one (an earlier smoke-test fluid may have made an implicit one). */
         void *comps[8] = {0};
-        unsigned it = 0, n = ((unsigned (__fastcall *)(void *, void *, void **, unsigned, unsigned *))
-                              *Slot(scene, 0x58))(scene, NULL, comps, 8, &it);
-        assert(n >= 2 && n <= 8 && comps[n - 1] != comp);
-        Timing(comp, VT_COMPARTMENT_GETTIMING, 0.01f, 2, NX_TIMESTEP_FIXED);
-        Timing(comps[n - 1], VT_COMPARTMENT_GETTIMING, 0.01f, 2, NX_TIMESTEP_FIXED);
-        puts("Passed: CPU overflow compartment copies the GPU compartment's timing");
+        unsigned it = 0, k, n = ((unsigned (__fastcall *)(void *, void *, void **, unsigned, unsigned *))
+                                 *Slot(scene, 0x58))(scene, NULL, comps, 8, &it);
+        /* ... game's, 3 extra GPU, CPU: the 4 newest were made by the fix. */
+        assert(n >= 5 && n <= 8 && comps[n - 5] == comp);
+        for (k = n - 5; k < n; ++k) Timing(comps[k], VT_COMPARTMENT_GETTIMING, 0.01f, 2, NX_TIMESTEP_FIXED);
+        puts("Passed: extra GPU and CPU compartments copy the game compartment's timing");
         /* The Steam game's 0.04 s x1 compartment step, set later, is rescaled too. */
         assert((BYTE *)*Slot(comp, VT_COMPARTMENT_SETTIMING) != g_core + 0x151650);
         ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
@@ -136,7 +136,7 @@ static void Overflow(void *scene, unsigned *fd)
         puts("Passed: the game's 0.04 s fluid step becomes 1/60 s by default");
     }
     {
-        /* 11 s of 60 Hz frames with 16 GPU + 8 CPU fluids live: one timeline line. */
+        /* 11 s of 60 Hz frames with 64 GPU + 6 CPU fluids live: one timeline line. */
         PFN_Simulate sim = (PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE);
         BOOL (__fastcall *fetch)(void *, void *, unsigned, BOOL, unsigned *) =
             (BOOL (__fastcall *)(void *, void *, unsigned, BOOL, unsigned *))*Slot(scene, 0x1f0);
@@ -153,7 +153,7 @@ static void Overflow(void *scene, unsigned *fd)
     items[4] = create(scene, NULL, fd);
     assert(items[4] && IsGpu(items[4]));
     for (i = 0; i < ARRAYSIZE(items); ++i) drop(scene, NULL, items[i]);
-    puts("Passed: 16 GPU + 8 CPU, descriptor integrity, GPU slot reuse");
+    puts("Passed: 64 GPU (4 compartments) + 6 CPU, descriptor integrity, GPU slot reuse");
 }
 
 static void Smoke(void)

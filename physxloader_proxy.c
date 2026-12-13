@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc6) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc7) ----");
 }
 
 static void LogLine(const char *msg)
@@ -167,7 +167,10 @@ typedef void *(__cdecl *PFN_CreateSDK)(unsigned ver, void *alloc, void *out, con
 #define VT_SCENE_COUNT            0x1a8
 #define VT_SCENE_FLUIDS           0x1ac
 #define VT_FLUID_WRITEDATA        0x030
-#define GPU_LIMIT                 16
+#define GPU_LIMIT                 16    /* GPU fluids per compartment */
+#define EXTRA_GPU                 3     /* extra GPU compartments: 64 GPU fluids in all */
+#define NX_DC_GPU_AUTO            0xffff0001u
+#define MAX_TRACKED               128
 #define VT_SCENE_SETTIMING        0x100
 #define VT_SCENE_GETTIMING        0x104
 #define VT_COMPARTMENT_GETTIMING  0x01c
@@ -188,7 +191,7 @@ typedef ParticleData *(__fastcall *GetWriteData)(void *, void *, ParticleData *)
 static PFN_Method1 g_origCreateScene, g_origCreateFluid;
 static ReleaseScene g_origReleaseScene;
 static BYTE *g_core;
-static BOOL g_profile, g_compare, g_predict;
+static BOOL g_profile, g_compare, g_predict, g_multiGpu;
 static unsigned g_stepHz;           /* fluid step rate; 0 keeps the game's step */
 static BOOL g_stepScene;            /* CRYO_PHYSX_STEP given: also rescale the scene */
 static PFN_SetTiming g_origSetTiming, g_origCompSetTiming;
@@ -295,9 +298,11 @@ static BOOL HookProperties(void *fluid)
  * covers registration and lookup, never calls back into the physics engine. */
 typedef struct SceneState {
     struct SceneState *next;
-    void *scene, *cpu, *fullCompartment;
-    BOOL confirmed;
-    unsigned peak, peakGpu, fallbacks, predicted, retries, failed, unknown, created;
+    void *scene, *cpu, *extra[EXTRA_GPU];
+    unsigned peak, peakGpu, fallbacks, predicted, retries, failed, unknown, created, extraFluids, extras;
+    /* Live GPU fluids and the compartment each one is in. */
+    struct { void *fluid, *comp; } gpu[MAX_TRACKED];
+    unsigned tracked;
     unsigned samples, peakParticles, peakEmpty, missing;
     LONGLONG worstTicks;
     /* simulate(): calls, PhysX substeps per call (0, 1, 2, 3+), elapsed times */
@@ -328,9 +333,9 @@ static void Summary(const SceneState *s)
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     sprintf_s(msg, sizeof(msg),
-        "Scene %p created=%u peakLive=%u peakGPU=%u CPUfallback=%u predictedOK=%u "
-        "GPUretries=%u failed=%u unclassifiedHWFailures=%u invalidViscosityTotal=%ld",
-        s->scene, s->created, s->peak, s->peakGpu, s->fallbacks, s->predicted,
+        "Scene %p created=%u peakLive=%u peakGPU=%u extraGPUcompartments=%u extraGPUfluids=%u "
+        "CPUfallback=%u predictedOK=%u GPUretries=%u failed=%u unclassifiedHWFailures=%u invalidViscosityTotal=%ld",
+        s->scene, s->created, s->peak, s->peakGpu, s->extras, s->extraFluids, s->fallbacks, s->predicted,
         s->retries, s->failed, s->unknown, g_props[1].invalid);
     LogLine(msg);
     if (s->simCalls > 1) {
@@ -526,6 +531,90 @@ static BOOL __fastcall Hook_FetchResults(void *scene, void *edx, unsigned status
     return r;
 }
 
+static BOOL IsGpuFluid(void *fluid)
+{
+    void *backend;
+    if (!fluid || *(BYTE **)fluid != g_core + 0x2afe0c) return FALSE;
+    backend = *(void **)((BYTE *)fluid + 0x14);
+    return backend && *(BYTE **)backend == g_core + 0x2c3734;
+}
+
+/* Drop tracked fluids the game has released (no longer in the scene's list). */
+static void Prune(SceneState *s)
+{
+    void *scene = s->scene;
+    unsigned n = ((GetCount)*Slot(scene, VT_SCENE_COUNT))(scene, NULL);
+    void **list = ((GetFluids)*Slot(scene, VT_SCENE_FLUIDS))(scene, NULL);
+    unsigned i, j, kept = 0;
+    for (i = 0; i < s->tracked; ++i) {
+        for (j = 0; j < n && list && list[j] != s->gpu[i].fluid; ++j) {}
+        if (list && j < n) s->gpu[kept++] = s->gpu[i];
+    }
+    s->tracked = kept;
+}
+
+static unsigned CountIn(const SceneState *s, void *comp)
+{
+    unsigned i, n = 0;
+    for (i = 0; i < s->tracked; ++i) n += s->gpu[i].comp == comp;
+    return n;
+}
+
+static void Track(SceneState *s, void *fluid, void *comp)
+{
+    unsigned i;
+    for (i = 0; i < s->tracked && s->gpu[i].fluid != fluid; ++i) {}
+    if (i == s->tracked) {
+        if (s->tracked == MAX_TRACKED) return;
+        ++s->tracked;
+    }
+    s->gpu[i].fluid = fluid;
+    s->gpu[i].comp = comp;
+}
+
+/* Copy a compartment's timing to a compartment the fix created. */
+static void CopyTiming(void *from, void *to)
+{
+    float step = 0.04f;
+    unsigned iter = 1, method = NX_TIMESTEP_INHERIT, sub;
+    if (from && Matches(from, VT_COMPARTMENT_GETTIMING, 0x1516c0, NULL))
+        ((PFN_GetTiming)*Slot(from, VT_COMPARTMENT_GETTIMING))(from, NULL, &step, &iter, &method, &sub);
+    ((PFN_SetTiming)*Slot(to, VT_COMPARTMENT_SETTIMING))(to, NULL, step, iter, method);
+}
+
+/* PhysX 2.7.3 allows 16 GPU fluids per compartment, not per scene, so a full
+ * game compartment can overflow into extra GPU compartments of the same kind. */
+static void *TryExtraGPU(SceneState *s, const void *desc, void *game)
+{
+    unsigned copy[FLUIDDESC_SIZE / 4], i;
+    for (i = 0; i < EXTRA_GPU; ++i) {
+        void *fluid;
+        if (!s->extra[i]) {
+            unsigned cd[7] = {NX_SCT_FLUID, NX_DC_GPU_AUTO, 0x42c80000, 8, 8, 0, 0x3f800000};
+            void *comp = ((PFN_Method1)*Slot(s->scene, VT_SCENE_CREATECOMPARTMENT))(s->scene, NULL, cd);
+            char msg[96];
+            if (!comp || !Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, Hook_CompSetTiming)) return NULL;
+            CopyTiming(game, comp);
+            s->extra[i] = comp;
+            ++s->extras;
+            sprintf_s(msg, sizeof(msg), "Extra GPU fluid compartment %u created (%p)", i + 1, comp);
+            LogLine(msg);
+        }
+        if (g_predict && CountIn(s, s->extra[i]) >= GPU_LIMIT) continue;
+        memcpy(copy, desc, sizeof(copy));
+        copy[FLUIDDESC_COMPARTMENT / 4] = (unsigned)s->extra[i];
+        fluid = g_origCreateFluid(s->scene, NULL, copy);
+        if (fluid && IsGpuFluid(fluid)) {
+            Track(s, fluid, s->extra[i]);
+            ++s->extraFluids;
+            return fluid;
+        }
+        if (fluid) return fluid;    /* created, but not on the GPU: keep it */
+        ++s->retries;
+    }
+    return NULL;
+}
+
 static void *TryCPU(SceneState *s, const void *desc)
 {
     unsigned copy[FLUIDDESC_SIZE / 4];
@@ -533,17 +622,10 @@ static void *TryCPU(SceneState *s, const void *desc)
         unsigned cd[7] = {NX_SCT_FLUID, NX_DC_CPU, 0x42c80000, 8, 8, 0, 0x3f800000};
         PFN_Method1 create = (PFN_Method1)*Slot(s->scene, VT_SCENE_CREATECOMPARTMENT);
         void *comp = create(s->scene, NULL, cd);
-        void *gpu = (void *)((const unsigned *)desc)[FLUIDDESC_COMPARTMENT / 4];
-        float step = 0.04f;
-        unsigned iter = 1, method = NX_TIMESTEP_INHERIT, sub;
         if (!comp || !Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, Hook_CompSetTiming)) return NULL;
         /* Step CPU fluids exactly like the GPU compartment they overflow from
          * (by default both inherit the scene's timing). */
-        if (gpu && Matches(gpu, VT_COMPARTMENT_GETTIMING, 0x1516c0, NULL)) {
-            ((PFN_GetTiming)*Slot(gpu, VT_COMPARTMENT_GETTIMING))(gpu, NULL, &step, &iter, &method, &sub);
-            LogTiming("GPU fluid compartment", gpu, step, iter, method);
-        }
-        ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, step, iter, method);
+        CopyTiming((void *)((const unsigned *)desc)[FLUIDDESC_COMPARTMENT / 4], comp);
         s->cpu = comp;
     }
     memcpy(copy, desc, sizeof(copy));
@@ -558,7 +640,7 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
     const unsigned *d = desc;
     void *fluid = NULL, *comp;
     unsigned gpu;
-    BOOL hardware, predict;
+    BOOL hardware;
     LARGE_INTEGER start, end;
     if (!s || !desc) return g_origCreateFluid(scene, edx, desc);
     if (g_profile) QueryPerformanceCounter(&start);
@@ -583,33 +665,34 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
             LogTiming("  finer step applied to", comp, step, iter, method);
         }
     }
-    predict = hardware && g_predict && s->confirmed && gpu == GPU_LIMIT && comp == s->fullCompartment;
-    if (predict) {
-        fluid = TryCPU(s, desc);
-        if (fluid) {
-            ++s->predicted;
-            ++s->fallbacks;
-        } else {
-            ++s->retries;
-            s->confirmed = FALSE;
+    if (hardware && comp) {
+        /* The game's compartment first, then extra GPU compartments, then the CPU.
+         * A compartment already holding 16 live GPU fluids is skipped. */
+        BOOL full;
+        Prune(s);
+        full = g_predict && CountIn(s, comp) >= GPU_LIMIT;
+        if (!full) {
+            fluid = g_origCreateFluid(scene, edx, desc);
+            if (fluid && IsGpuFluid(fluid)) Track(s, fluid, comp);
+            if (!fluid && CountIn(s, comp) < GPU_LIMIT) ++s->unknown;
         }
-    }
-    if (!fluid) {
-        fluid = g_origCreateFluid(scene, edx, desc);
-        if (!fluid && hardware && !predict) {
-            /* Preserve v1's recovery for any rejected hardware request. Only
-             * infer saturation after a successful retry at the verified cap. */
-            if (gpu != GPU_LIMIT) ++s->unknown;
+        if (!fluid && g_multiGpu) {
+            fluid = TryExtraGPU(s, desc, comp);
+            if (fluid && s->extraFluids == 1) LogLine("First fluid in an extra GPU compartment");
+        }
+        if (!fluid) {
             fluid = TryCPU(s, desc);
             if (fluid) {
-                if (gpu == GPU_LIMIT) {
-                    s->confirmed = TRUE;
-                    s->fullCompartment = comp;
-                }
-                if (++s->fallbacks == 1)
-                    LogLine(gpu == GPU_LIMIT ? "First CPU fallback at 16 live GPU fluids"
-                                             : "CPU fallback after unclassified hardware rejection");
+                if (full) ++s->predicted;
+                if (++s->fallbacks == 1) LogLine("First CPU fallback: all GPU compartments full");
             }
+        }
+    } else {
+        fluid = g_origCreateFluid(scene, edx, desc);
+        if (!fluid && hardware) {
+            ++s->unknown;
+            fluid = TryCPU(s, desc);
+            if (fluid && ++s->fallbacks == 1) LogLine("CPU fallback after unclassified hardware rejection");
         }
     }
     if (fluid) {
@@ -619,11 +702,7 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
             unsigned live = ((GetCount)*Slot(scene, VT_SCENE_COUNT))(scene, NULL);
             s->peak = max(s->peak, live);
         }
-        if (*(BYTE **)fluid == g_core + 0x2afe0c) {
-            void *backend = *(void **)((BYTE *)fluid + 0x14);
-            if (backend && *(BYTE **)backend == g_core + 0x2c3734)
-                s->peakGpu = max(s->peakGpu, gpu + 1);
-        }
+        if (IsGpuFluid(fluid)) s->peakGpu = max(s->peakGpu, gpu + 1);
     } else {
         ++s->failed;
         LogLine("ERROR: fluid creation failed");
@@ -721,6 +800,7 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     g_profile = Enabled("CRYO_PHYSX_PROFILE", FALSE);
     g_compare = Enabled("CRYO_PHYSX_COMPARE", TRUE);
     g_predict = Enabled("CRYO_PHYSX_PREDICT", TRUE);
+    g_multiGpu = Enabled("CRYO_PHYSX_MULTIGPU", TRUE);
     {
         char value[8];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_STEP", value, sizeof(value));
@@ -738,8 +818,8 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     ok = Patch(sdk, VT_SDK_RELEASESCENE, 0x12f080, Hook_ReleaseScene, (void **)&g_origReleaseScene) &&
          Patch(sdk, VT_SDK_CREATESCENE, 0x130810, Hook_CreateScene, (void **)&g_origCreateScene);
     ReleaseSRWLockExclusive(&g_lock);
-    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d profile=%d step=%u%s",
-              ok, g_compare, g_predict, g_profile, g_stepHz,
+    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d multigpu=%d profile=%d step=%u%s",
+              ok, g_compare, g_predict, g_multiGpu, g_profile, g_stepHz,
               !g_stepHz ? " (game timing)" : g_stepScene ? " (scene+fluids)" : " (fluids)");
     LogLine(msg);
     return sdk;
