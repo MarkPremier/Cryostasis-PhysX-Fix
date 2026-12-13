@@ -128,6 +128,11 @@ static void Overflow(void *scene, unsigned *fd)
         Timing(comp, VT_COMPARTMENT_GETTIMING, 0.01f, 2, NX_TIMESTEP_FIXED);
         Timing(comps[n - 1], VT_COMPARTMENT_GETTIMING, 0.01f, 2, NX_TIMESTEP_FIXED);
         puts("Passed: CPU overflow compartment copies the GPU compartment's timing");
+        /* The Steam game's 0.04 s x1 compartment step, set later, is rescaled too. */
+        assert((BYTE *)*Slot(comp, VT_COMPARTMENT_SETTIMING) != g_core + 0x151650);
+        ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
+        Timing(comp, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
+        puts("Passed: compartment setTiming is rescaled by CRYO_PHYSX_STEP");
     }
     drop(scene, NULL, items[4]);
     fd[0xb4/4] = (unsigned)&counts[4];

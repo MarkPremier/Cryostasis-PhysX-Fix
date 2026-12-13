@@ -101,7 +101,7 @@ That's useful for bug reports.
 | `CRYO_PHYSX_COMPARE` | 1 | Skip setter calls that don't change the value. `0` forwards them. |
 | `CRYO_PHYSX_PREDICT` | 1 | Send fluids straight to the CPU once the GPU is confirmed full. `0` always tries the GPU first. |
 | `CRYO_PHYSX_PROFILE` | 0 | `1` adds per-setter counts, particle counts and creation timings to the log. |
-| `CRYO_PHYSX_STEP` | off | Experimental. A physics rate in Hz (30–240). Splits any longer fixed physics step (scene or fluid compartment) into steps of that size, at a higher physics cost. The Steam version's scene already uses 60 Hz. |
+| `CRYO_PHYSX_STEP` | off | Experimental. A physics rate in Hz (30–240), e.g. `60`. Splits any longer fixed physics step into steps of that size. The Steam version runs the scene at 60 Hz but its GPU fluids at 25 Hz (0.04 s steps), so fluid effects look choppy at high frame rates; `60` makes them update every frame at 60 fps, at about 2.4× the fluid simulation cost. |
 
 From Steam you can set one with the launch option `cmd /c "set CRYO_PHYSX_PROFILE=1&& %command%"`.
 

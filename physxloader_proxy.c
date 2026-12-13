@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc3) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc4) ----");
 }
 
 static void LogLine(const char *msg)
@@ -188,7 +188,7 @@ static ReleaseScene g_origReleaseScene;
 static BYTE *g_core;
 static BOOL g_profile, g_compare, g_predict;
 static unsigned g_stepHz;           /* CRYO_PHYSX_STEP; 0 keeps the game's step */
-static PFN_SetTiming g_origSetTiming;
+static PFN_SetTiming g_origSetTiming, g_origCompSetTiming;
 static PFN_Simulate g_origSimulate;
 static LONG g_timingLogs;
 static SRWLOCK g_lock = SRWLOCK_INIT;
@@ -453,6 +453,20 @@ static void __fastcall Hook_Simulate(void *scene, void *edx, float elapsed)
     if (elapsed > s->simMax) s->simMax = elapsed;
 }
 
+/* The game gives its GPU fluid compartment its own fixed step (0.04 s in the
+ * Steam version), so fluids update at 25 Hz while the scene runs at 60 Hz. */
+static void __fastcall Hook_CompSetTiming(void *comp, void *edx, float step, unsigned iter, unsigned method)
+{
+    float newStep = step;
+    unsigned newIter = iter;
+    BOOL changed = Rescale(&newStep, &newIter, method);
+    if (changed && InterlockedIncrement(&g_timingLogs) <= 32) {
+        LogTiming("Game set compartment", comp, step, iter, method);
+        LogTiming("  CRYO_PHYSX_STEP applied to", comp, newStep, newIter, method);
+    }
+    g_origCompSetTiming(comp, edx, newStep, newIter, method);
+}
+
 static void *TryCPU(SceneState *s, const void *desc)
 {
     unsigned copy[FLUIDDESC_SIZE / 4];
@@ -463,7 +477,7 @@ static void *TryCPU(SceneState *s, const void *desc)
         void *gpu = (void *)((const unsigned *)desc)[FLUIDDESC_COMPARTMENT / 4];
         float step = 0.04f;
         unsigned iter = 1, method = NX_TIMESTEP_INHERIT, sub;
-        if (!comp || !Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, NULL)) return NULL;
+        if (!comp || !Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, Hook_CompSetTiming)) return NULL;
         /* Step CPU fluids exactly like the GPU compartment they overflow from
          * (by default both inherit the scene's timing). */
         if (gpu && Matches(gpu, VT_COMPARTMENT_GETTIMING, 0x1516c0, NULL)) {
@@ -492,11 +506,17 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
     hardware = (d[FLUIDDESC_FLAGS / 4] & NX_FF_HARDWARE) != 0;
     comp = (void *)d[FLUIDDESC_COMPARTMENT / 4];
     gpu = Snapshot(s);
-    if (hardware && comp && !s->compartmentLogged && Matches(comp, VT_COMPARTMENT_GETTIMING, 0x1516c0, NULL) &&
-        Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, NULL)) {
+    if (hardware && comp && !s->compartmentLogged && Matches(comp, VT_COMPARTMENT_GETTIMING, 0x1516c0, NULL)) {
         float step;
         unsigned iter, method, sub;
+        BOOL hooked;
         s->compartmentLogged = TRUE;
+        /* Later setTiming calls on any compartment go through the rescaling hook. */
+        AcquireSRWLockExclusive(&g_lock);
+        hooked = !g_stepHz ||
+                 Patch(comp, VT_COMPARTMENT_SETTIMING, 0x151650, Hook_CompSetTiming, (void **)&g_origCompSetTiming);
+        ReleaseSRWLockExclusive(&g_lock);
+        if (!hooked) LogLine("Unknown compartment setTiming slot");
         ((PFN_GetTiming)*Slot(comp, VT_COMPARTMENT_GETTIMING))(comp, NULL, &step, &iter, &method, &sub);
         LogTiming("GPU fluid compartment", comp, step, iter, method);
         if (Rescale(&step, &iter, method)) {
