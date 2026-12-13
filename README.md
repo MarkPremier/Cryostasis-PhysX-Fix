@@ -37,15 +37,22 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
    compartment with the same timing. Slots free up again as fluids are released.
    Nothing is removed or scaled down.
 
-   PhysX also accepts more GPU fluids in extra compartments, but each one takes a large
-   share of an internal PhysX resource used for GPU mirroring. In long Chronos fights,
-   PhysX failed an internal allocation (`CpuHeapMalloc` in `PxgMirrored.h`, written to the
-   game's `memory_failure_log.txt`) and crashed 13–15 seconds after a third compartment
-   with 2 GB, and after a fourth with 4 GB, while address space was still free. Two
-   compartments held up in both. The extra GPU fluids gave no measurable frame-rate gain
-   (the Chronos slowdown starts at 9–15 fluids, before any overflow), so by default the
-   proxy adds none and overflow goes to the CPU. `CRYO_PHYSX_MULTIGPU=1` opts in to one
-   extra compartment. The log's first line shows `multigpu=` and the address space.
+   PhysX also accepts more GPU fluids in extra compartments, but its GPU path mirrors data
+   through two fixed pools reserved when the SDK starts: pinned host memory and GPU memory,
+   128 MB each. Each compartment takes a large share. When the pinned pool is full, PhysX
+   writes `CpuHeapMalloc failure` (in `PxgMirrored.h`) to the game's
+   `memory_failure_log.txt` and crashes copying into the empty pointer it got back. In
+   long Chronos fights that happened after a third compartment with 2 GB and a fourth
+   with 4 GB.
+
+   PhysX has an undocumented SDK-descriptor setting for the pool size. With 4 GB (the
+   large-address-aware flag on `Cryostasis.exe`) the proxy sets both pools to 256 MB,
+   measures the pinned pool, and adds one extra GPU compartment (32 GPU fluids) only
+   while the pool has room: at most half full for a new compartment, three quarters for
+   another fluid in it. Otherwise overflow goes to the CPU. With 2 GB, which includes
+   the Steam exe, whose DRM refuses that flag, the pools stay at 128 MB and there are no
+   extra compartments. The log's first line shows `multigpu=`, the address space and
+   the pool size; the timeline shows how full the pool is.
 
 2. **Stutter fix.** The game re-applies each spark fluid's whole physics setup (stiffness,
    viscosity, damping, restitution, adhesion, collision response) for every particle it
@@ -120,7 +127,8 @@ That's useful for bug reports.
 |---|---|---|
 | `CRYO_PHYSX_COMPARE` | 1 | Skip setter calls that don't change the value. `0` forwards them. |
 | `CRYO_PHYSX_PREDICT` | 1 | Skip compartments already holding 16 GPU fluids. `0` tries each one in turn. |
-| `CRYO_PHYSX_MULTIGPU` | 0 | Number of extra GPU compartments (16 fluids each) before the CPU, `0`–`3`. Above the default, PhysX can crash in long effect-heavy fights. |
+| `CRYO_PHYSX_MULTIGPU` | 1 with 256 MB pools, else 0 | Number of extra GPU compartments (16 fluids each) before the CPU, `0`–`3`. The pool guard still applies. |
+| `CRYO_PHYSX_GPUHEAP` | 256 with 4 GB, else unchanged | Size of PhysX's two GPU pools in MB, `64`–`512`; `0` keeps PhysX's 128 MB. Each MB is taken once from the game's address space and once from video memory. |
 | `CRYO_PHYSX_PROFILE` | 0 | `1` adds per-setter counts, particle counts and creation timings to the log. |
 | `CRYO_PHYSX_STEP` | fluids at 60 | `0` keeps the game's own fluid timing (25 Hz). A rate in Hz (30–240) uses that rate for fluids and also splits any coarser scene step. |
 

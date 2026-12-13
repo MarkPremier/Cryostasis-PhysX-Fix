@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc10) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc11) ----");
 }
 
 static void LogLine(const char *msg)
@@ -201,6 +201,35 @@ static PFN_FetchResults g_origFetchResults;
 static LARGE_INTEGER g_qpf;
 static LONG g_timingLogs;
 static SRWLOCK g_lock = SRWLOCK_INIT;
+
+/* PhysX's GPU path mirrors data through two fixed pools reserved at SDK creation:
+ * pinned host memory (its "CpuHeap") and GPU memory at the same offsets. Both are
+ * 128 MB unless the SDK descriptor sets an undocumented flag (bit 31 of +0x10),
+ * then +0x14 gives the size in MB. When the pinned pool is full, PhysX logs
+ * "CpuHeapMalloc failure" and copies into the NULL it got back (PhysXCore+28f884).
+ * Each GPU fluid compartment takes a large share, so the proxy enlarges the pools
+ * with 4 GB, measures the pinned pool, and only adds GPU compartments with room. */
+#define NX_SDKF_GPU_HEAP          0x80000000u
+#define RVA_GPU_CONTEXT           0x2f5ce8   /* -> manager -> context */
+#define RVA_HEAP_VTABLE           0x2c8efc   /* shared by the pinned and GPU heaps */
+#define VT_HEAP_ALLOC             0x08
+#define VT_HEAP_FREE              0x0c
+#define VT_HEAP_OP4               0x10
+#define VT_HEAP_OP5               0x14
+#define POOL_SLOTS                (1u << 16)
+typedef void *(__fastcall *PFN_HeapAlloc)(void *, void *, unsigned);
+typedef unsigned (__fastcall *PFN_HeapFree)(void *, void *, void *);
+typedef unsigned (__fastcall *PFN_Heap2)(void *, void *, unsigned, unsigned);
+static PFN_HeapAlloc g_origHeapAlloc;
+static PFN_HeapFree g_origHeapFree;
+static PFN_Heap2 g_origHeapOp4, g_origHeapOp5;
+static void *volatile g_pinnedHeap;
+static unsigned g_poolSize, g_poolUsed, g_poolPeak, g_poolCount, g_gpuHeapMb;
+static LONG g_poolFails, g_poolOp4, g_poolOp5;
+static BOOL g_poolGauge;
+static struct PoolEntry { void *p; unsigned size; } *g_poolMap;
+static SRWLOCK g_poolLock = SRWLOCK_INIT;
+static void PoolText(char *buf, size_t size);
 
 static void **Slot(void *obj, unsigned off)
 {
@@ -300,7 +329,7 @@ static BOOL HookProperties(void *fluid)
 typedef struct SceneState {
     struct SceneState *next;
     void *scene, *cpu, *extra[EXTRA_GPU];
-    unsigned peak, peakGpu, fallbacks, predicted, retries, failed, unknown, created, extraFluids, extras;
+    unsigned peak, peakGpu, fallbacks, predicted, retries, failed, unknown, created, extraFluids, extras, poolRefusals;
     /* Live GPU fluids and the compartment each one is in. */
     struct { void *fluid, *comp; } gpu[MAX_TRACKED];
     unsigned tracked;
@@ -357,6 +386,13 @@ static void Summary(const SceneState *s)
         Property *p = &g_props[i];
         sprintf_s(msg, sizeof(msg), "Process totals %s invalid=%ld unchanged=%ld forwarded=%ld",
                   p->name, p->invalid, p->same, p->forwarded);
+        LogLine(msg);
+    }
+    if (g_pinnedHeap) {
+        PoolText(msg, sizeof(msg));
+        LogLine(msg[0] ? msg + 2 : msg);
+        sprintf_s(msg, sizeof(msg), "  GPU pool: %ld failed allocations, other heap calls %ld/%ld, %u GPU-pool refusals",
+                  g_poolFails, g_poolOp4, g_poolOp5, s->poolRefusals);
         LogLine(msg);
     }
 }
@@ -473,22 +509,151 @@ static void AddressSpace(unsigned *usedMb, unsigned *largestFreeMb)
     *largestFreeMb = (unsigned)(largest >> 20);
 }
 
+static unsigned PoolHash(void *p)
+{
+    return ((unsigned)p >> 4) * 2654435761u >> 16;
+}
+
+/* Under g_poolLock. Open addressing; removal shifts later entries back. */
+static void PoolAdd(void *p, unsigned size)
+{
+    unsigned i;
+    for (i = PoolHash(p); g_poolMap[i].p; i = (i + 1) & (POOL_SLOTS - 1)) {
+        if (g_poolMap[i].p == p) {
+            g_poolUsed -= g_poolMap[i].size;
+            break;
+        }
+    }
+    if (!g_poolMap[i].p) {
+        if (g_poolCount >= POOL_SLOTS / 8 * 7) {
+            g_poolGauge = FALSE;               /* too many to track: assume no room */
+            return;
+        }
+        ++g_poolCount;
+    }
+    g_poolMap[i].p = p;
+    g_poolMap[i].size = size;
+    g_poolUsed += size;
+    if (g_poolUsed > g_poolPeak) g_poolPeak = g_poolUsed;
+}
+
+static void PoolRemove(void *p)
+{
+    unsigned i, j, k;
+    for (i = PoolHash(p); g_poolMap[i].p != p; i = (i + 1) & (POOL_SLOTS - 1))
+        if (!g_poolMap[i].p) return;           /* allocated before the hook */
+    g_poolUsed -= g_poolMap[i].size;
+    --g_poolCount;
+    for (j = i;;) {
+        j = (j + 1) & (POOL_SLOTS - 1);
+        if (!g_poolMap[j].p) break;
+        k = PoolHash(g_poolMap[j].p);
+        if (i <= j ? (i < k && k <= j) : (i < k || k <= j)) continue;
+        g_poolMap[i] = g_poolMap[j];
+        i = j;
+    }
+    g_poolMap[i].p = NULL;
+}
+
+static void *__fastcall Hook_HeapAlloc(void *heap, void *edx, unsigned size)
+{
+    void *p = g_origHeapAlloc(heap, edx, size);
+    if (heap == g_pinnedHeap) {
+        AcquireSRWLockExclusive(&g_poolLock);
+        if (!p) ++g_poolFails;
+        else if (g_poolGauge) PoolAdd(p, size);
+        ReleaseSRWLockExclusive(&g_poolLock);
+    }
+    return p;
+}
+
+static unsigned __fastcall Hook_HeapFree(void *heap, void *edx, void *p)
+{
+    if (heap == g_pinnedHeap && p) {
+        AcquireSRWLockExclusive(&g_poolLock);
+        if (g_poolGauge) PoolRemove(p);
+        ReleaseSRWLockExclusive(&g_poolLock);
+    }
+    return g_origHeapFree(heap, edx, p);
+}
+
+/* Two heap methods of unknown use: counted, so the log shows if the gauge misses them. */
+static unsigned __fastcall Hook_HeapOp4(void *heap, void *edx, unsigned a, unsigned b)
+{
+    if (heap == g_pinnedHeap) InterlockedIncrement(&g_poolOp4);
+    return g_origHeapOp4(heap, edx, a, b);
+}
+
+static unsigned __fastcall Hook_HeapOp5(void *heap, void *edx, unsigned a, unsigned b)
+{
+    if (heap == g_pinnedHeap) InterlockedIncrement(&g_poolOp5);
+    return g_origHeapOp5(heap, edx, a, b);
+}
+
+/* Called under g_lock after SDK creation. FALSE: no GPU pools or unknown layout. */
+static BOOL HookPinnedPool(void)
+{
+    unsigned **mgr = *(unsigned ***)(g_core + RVA_GPU_CONTEXT), *ctx;
+    void *heap;
+    if (!mgr || !(ctx = *mgr)) return FALSE;
+    heap = (void *)ctx[0x48 / 4];
+    if (!heap || *(BYTE **)heap != g_core + RVA_HEAP_VTABLE || ctx[0x50 / 4] < (16u << 20)) return FALSE;
+    if (heap == g_pinnedHeap) return g_poolGauge || g_poolCount;
+    if (!g_poolMap) g_poolMap = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, POOL_SLOTS * sizeof(*g_poolMap));
+    if (!g_poolMap ||
+        !Patch(heap, VT_HEAP_ALLOC, 0x269ae0, Hook_HeapAlloc, (void **)&g_origHeapAlloc) ||
+        !Patch(heap, VT_HEAP_FREE, 0x269b50, Hook_HeapFree, (void **)&g_origHeapFree) ||
+        !Patch(heap, VT_HEAP_OP4, 0x269bc0, Hook_HeapOp4, (void **)&g_origHeapOp4) ||
+        !Patch(heap, VT_HEAP_OP5, 0x269c30, Hook_HeapOp5, (void **)&g_origHeapOp5))
+        return FALSE;
+    AcquireSRWLockExclusive(&g_poolLock);
+    memset(g_poolMap, 0, POOL_SLOTS * sizeof(*g_poolMap));
+    g_poolSize = ctx[0x50 / 4];
+    g_poolUsed = g_poolPeak = g_poolCount = 0;
+    g_poolGauge = TRUE;
+    g_pinnedHeap = heap;
+    ReleaseSRWLockExclusive(&g_poolLock);
+    return TRUE;
+}
+
+/* Is the pinned pool at most percent full? Without a working gauge: no. */
+static BOOL PoolRoom(unsigned percent)
+{
+    BOOL room;
+    AcquireSRWLockShared(&g_poolLock);
+    room = g_poolGauge && g_poolSize && g_poolUsed / 100 * 100 <= g_poolSize / 100 * percent;
+    ReleaseSRWLockShared(&g_poolLock);
+    return room;
+}
+
+static void PoolText(char *buf, size_t size)
+{
+    AcquireSRWLockShared(&g_poolLock);
+    if (g_pinnedHeap)
+        sprintf_s(buf, size, ", GPU pool %u of %u MB used (peak %u)%s", g_poolUsed >> 20, g_poolSize >> 20,
+                  g_poolPeak >> 20, g_poolGauge ? "" : " [gauge off]");
+    else
+        *buf = 0;
+    ReleaseSRWLockShared(&g_poolLock);
+}
+
 static void Timeline(SceneState *s, LONGLONG now)
 {
     double secs = (double)(now - s->winStart) / g_qpf.QuadPart, ms = 1000.0 / g_qpf.QuadPart;
     unsigned live, gpu, usedMb, freeMb;
-    char msg[320];
+    char msg[400], pool[96];
     if (secs < 10) return;
+    PoolText(pool, sizeof(pool));
     AddressSpace(&usedMb, &freeMb);
     live = ((GetCount)*Slot(s->scene, VT_SCENE_COUNT))(s->scene, NULL);
     gpu = Snapshot(s);
     if (live || s->winCalls < secs * 55) {
         sprintf_s(msg, sizeof(msg),
             "  timeline: %.1f fps (worst frame %.0f ms), %.2f PhysX steps/frame, per frame: simulate %.2f ms, "
-            "fetchResults %.2f ms (worst %.0f ms), fluids GPU %u CPU %u, memory %u MB used, largest free %u MB",
+            "fetchResults %.2f ms (worst %.0f ms), fluids GPU %u CPU %u, memory %u MB used, largest free %u MB%s",
             s->winCalls / secs, s->winFrameMax * ms, s->winCalls ? (double)s->winSteps / s->winCalls : 0.0,
             s->winCalls ? s->winSim * ms / s->winCalls : 0.0, s->winCalls ? s->winFetch * ms / s->winCalls : 0.0,
-            s->winFetchMax * ms, gpu, live - gpu, usedMb, freeMb);
+            s->winFetchMax * ms, gpu, live - gpu, usedMb, freeMb, pool);
         LogLine(msg);
     }
     s->winStart = now;
@@ -614,19 +779,32 @@ static void *TryExtraGPU(SceneState *s, const void *desc, void *game)
     unsigned copy[FLUIDDESC_SIZE / 4], i;
     for (i = 0; i < g_multiGpu && i < EXTRA_GPU; ++i) {
         void *fluid;
+        /* A new compartment only with the pinned pool at most half full, a fluid in
+         * an existing one at most three quarters: the pool grows after creation. */
+        if (!PoolRoom(s->extra[i] ? 75 : 50)) {
+            char msg[160], pool[96];
+            if (++s->poolRefusals == 1) {
+                PoolText(pool, sizeof(pool));
+                sprintf_s(msg, sizeof(msg), "Extra GPU compartment refused, overflow to the CPU%s", pool);
+                LogLine(msg);
+            }
+            return NULL;
+        }
         if (!s->extra[i]) {
             unsigned cd[7] = {NX_SCT_FLUID, NX_DC_GPU_AUTO, 0x42c80000, 8, 8, 0, 0x3f800000};
             void *comp = ((PFN_Method1)*Slot(s->scene, VT_SCENE_CREATECOMPARTMENT))(s->scene, NULL, cd);
-            char msg[160];
+            char msg[240];
             if (!comp || !Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, Hook_CompSetTiming)) return NULL;
             CopyTiming(game, comp);
             s->extra[i] = comp;
             ++s->extras;
             {
                 unsigned usedMb, freeMb;
+                char pool[96];
                 AddressSpace(&usedMb, &freeMb);
-                sprintf_s(msg, sizeof(msg), "Extra GPU fluid compartment %u created (%p), memory %u MB used, largest free %u MB",
-                          i + 1, comp, usedMb, freeMb);
+                PoolText(pool, sizeof(pool));
+                sprintf_s(msg, sizeof(msg), "Extra GPU fluid compartment %u created (%p), memory %u MB used, largest free %u MB%s",
+                          i + 1, comp, usedMb, freeMb, pool);
             }
             LogLine(msg);
         }
@@ -811,14 +989,67 @@ static BOOL Supported(BYTE *module)
            nt->OptionalHeader.SizeOfImage == 0x528000;
 }
 
+/* The supported PhysXCore, checked from its file before it is loaded. */
+static BOOL CoreFileSupported(void)
+{
+    char path[MAX_PATH];
+    BYTE head[4096];
+    DWORD got = 0;
+    HANDLE f;
+    BYTE *core = (BYTE *)GetModuleHandleA("PhysXCore.dll");
+    IMAGE_NT_HEADERS *nt;
+    LONG at;
+    if (core) return Supported(core);
+    if (!ExpandEnvironmentStringsA("%ProgramFiles%\\NVIDIA Corporation\\PhysX\\Engine\\v2.7.3\\PhysXCore.dll",
+                                   path, sizeof(path)))
+        return FALSE;
+    f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    ReadFile(f, head, sizeof(head), &got, NULL);
+    CloseHandle(f);
+    if (got < sizeof(IMAGE_DOS_HEADER) || ((IMAGE_DOS_HEADER *)head)->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+    at = ((IMAGE_DOS_HEADER *)head)->e_lfanew;
+    if (at < 0 || (DWORD)at + sizeof(IMAGE_NT_HEADERS) > got) return FALSE;
+    nt = (IMAGE_NT_HEADERS *)(head + at);
+    return nt->Signature == IMAGE_NT_SIGNATURE && nt->FileHeader.TimeDateStamp == 0x60ed964e &&
+           nt->OptionalHeader.SizeOfImage == 0x528000;
+}
+
+/* CRYO_PHYSX_GPUHEAP: pool size in MB (64-512), 0 for PhysX's 128 MB.
+ * Default: 256 MB with 4 GB of address space, else unchanged. */
+static unsigned GpuHeapMb(void)
+{
+    char value[8];
+    DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_GPUHEAP", value, sizeof(value));
+    unsigned mb = n && n < sizeof(value) ? (unsigned)atoi(value) : ~0u;
+    if (n == 1 && *value == '0') return 0;
+    if (mb >= 64 && mb <= 512) return mb;
+    return AddressLimit() > 0x80000000u ? 256 : 0;
+}
+
 void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, const void *desc, void *err)
 {
     void *sdk;
     BYTE *core;
-    BOOL ok;
-    char msg[192];
+    BOOL ok, pool;
+    char msg[256];
+    unsigned copy[16];
+    const void *use = desc;
     EnsureInit();
-    sdk = ((PFN_CreateSDK)g_fn[1])(ver, alloc, out, desc, err);
+    /* Pool size only counts at the first creation: later calls return the same SDK. */
+    g_gpuHeapMb = 0;
+    if (desc && ver == 0x02070300 && !g_pinnedHeap && GpuHeapMb() && CoreFileSupported()) {
+        BOOL read = TRUE;
+        __try { memcpy(copy, desc, sizeof(copy)); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { read = FALSE; }
+        if (read && !((copy[4] & NX_SDKF_GPU_HEAP) && copy[5] >= GpuHeapMb())) {
+            g_gpuHeapMb = GpuHeapMb();
+            copy[4] |= NX_SDKF_GPU_HEAP;
+            copy[5] = g_gpuHeapMb;
+            use = copy;
+        }
+    }
+    sdk = ((PFN_CreateSDK)g_fn[1])(ver, alloc, out, use, err);
     core = (BYTE *)GetModuleHandleA("PhysXCore.dll");
     if (!sdk || ver != 0x02070300 || !Supported(core) || *(BYTE **)sdk != core + 0x2b6d04) {
         LogLine("SDK unavailable or unverified build, bypassing PhysX fixes");
@@ -830,17 +1061,19 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     g_profile = Enabled("CRYO_PHYSX_PROFILE", FALSE);
     g_compare = Enabled("CRYO_PHYSX_COMPARE", TRUE);
     g_predict = Enabled("CRYO_PHYSX_PREDICT", TRUE);
+    pool = HookPinnedPool();
     /* Each GPU compartment takes a large share of a PhysX GPU-mirroring resource.
      * In the Chronos fight PhysX failed an internal allocation (CpuHeapMalloc in
      * PxgMirrored.h) and crashed 13-15 s after a 3rd compartment at 2 GB and a
      * 4th at 4 GB, with free address space left. Two compartments held up in
      * both. The extra GPU fluids gave no measurable fps gain in either run (the
-     * Chronos slowdown starts at 9-15 fluids, before any overflow), so the default
-     * is none: overflow goes to the CPU. CRYO_PHYSX_MULTIGPU=1-3 opts in. */
+     * Chronos slowdown starts at 9-15 fluids, before any overflow). With the pools
+     * enlarged to 256 MB and measured, one extra compartment is the default; with
+     * PhysX's 128 MB, none. CRYO_PHYSX_MULTIGPU=0-3 overrides; the pool guard stays. */
     {
         char value[4];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", value, sizeof(value));
-        g_multiGpu = 0;
+        g_multiGpu = pool && g_poolSize >= (256u << 20) ? 1 : 0;
         if (n == 1 && *value >= '0' && *value <= '3') g_multiGpu = *value - '0';
     }
     {
@@ -860,10 +1093,12 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     ok = Patch(sdk, VT_SDK_RELEASESCENE, 0x12f080, Hook_ReleaseScene, (void **)&g_origReleaseScene) &&
          Patch(sdk, VT_SDK_CREATESCENE, 0x130810, Hook_CreateScene, (void **)&g_origCreateScene);
     ReleaseSRWLockExclusive(&g_lock);
-    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d multigpu=%d profile=%d step=%u%s address space %u MB",
+    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d multigpu=%d profile=%d step=%u%s address space %u MB, "
+              "GPU pools %u MB%s%s",
               ok, g_compare, g_predict, g_multiGpu, g_profile, g_stepHz,
               !g_stepHz ? " (game timing)" : g_stepScene ? " (scene+fluids)" : " (fluids)",
-              (unsigned)((AddressLimit() >> 20) + 1));
+              (unsigned)((AddressLimit() >> 20) + 1), g_poolSize >> 20,
+              g_gpuHeapMb ? " (enlarged)" : "", pool ? ", gauge on" : ", no gauge");
     LogLine(msg);
     return sdk;
 }

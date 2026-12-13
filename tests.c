@@ -156,6 +156,47 @@ static void Overflow(void *scene, unsigned *fd)
     puts("Passed: 64 GPU (4 compartments) + 6 CPU, descriptor integrity, GPU slot reuse");
 }
 
+/* The pinned-pool gauge's table, against a plain reference, with heavy churn. */
+static void PoolTable(void)
+{
+    static void *live[20000];
+    static unsigned sizes[20000];
+    unsigned n = 0, i, seed = 12345, sum = 0, peak = 0;
+    g_poolMap = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, POOL_SLOTS * sizeof(*g_poolMap));
+    assert(g_poolMap);
+    g_poolGauge = TRUE;
+    for (i = 0; i < 400000; ++i) {
+        seed = seed * 1103515245 + 12345;
+        if (n < ARRAYSIZE(live) && (n == 0 || (seed >> 16) % 3)) {
+            void *p = (void *)(0x0a000000 + ((seed >> 4) & 0x07fffff0));
+            unsigned k;
+            for (k = 0; k < n && live[k] != p; ++k) {}
+            if (k < n) continue;                 /* address already live */
+            live[n] = p;
+            sizes[n] = (seed >> 8) % 65536 + 16;
+            sum += sizes[n];
+            PoolAdd(live[n], sizes[n]);
+            ++n;
+        } else {
+            unsigned k = (seed >> 16) % n;
+            sum -= sizes[k];
+            PoolRemove(live[k]);
+            live[k] = live[--n];
+            sizes[k] = sizes[n];
+        }
+        if (sum > peak) peak = sum;
+        assert(g_poolUsed == sum && g_poolCount == n && g_poolGauge);
+    }
+    PoolRemove((void *)0x12345670);               /* unknown pointer: ignored */
+    assert(g_poolUsed == sum && g_poolPeak == peak);
+    while (n) { PoolRemove(live[--n]); }
+    assert(g_poolUsed == 0 && g_poolCount == 0);
+    for (i = 0; i < POOL_SLOTS; ++i) assert(!g_poolMap[i].p);
+    HeapFree(GetProcessHeap(), 0, g_poolMap);
+    g_poolMap = NULL;
+    puts("Passed: pinned-pool gauge table matches a reference over 400k operations");
+}
+
 static void Smoke(void)
 {
     HMODULE dll = LoadLibraryA(".\\PhysXLoader.dll");
@@ -172,11 +213,26 @@ static void Smoke(void)
         SetEnvironmentVariableA("CRYO_PHYSX_PROFILE", "1");
     SetEnvironmentVariableA("CRYO_PHYSX_STEP", NULL);   /* default: 60 Hz fluids only */
     SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", "3"); /* all three extra GPU compartments */
+    SetEnvironmentVariableA("CRYO_PHYSX_GPUHEAP", "256"); /* tests.exe has 2 GB: force the 4 GB default */
     sdk = create(0x02070300, NULL, NULL, sdkDesc, &error);
     printf("SDK %p error %u\n", sdk, error);
     assert(sdk);
     g_core = (BYTE *)GetModuleHandleA("PhysXCore.dll");
     assert(Supported(g_core));
+    assert(sdkDesc[4] == 0 && sdkDesc[5] == 0);           /* the caller's descriptor is untouched */
+    {
+        unsigned **mgr = *(unsigned ***)(g_core + RVA_GPU_CONTEXT), *ctx = mgr ? *mgr : NULL;
+        if (ctx) {
+            void *heap = (void *)ctx[0x48 / 4];
+            printf("GPU pools %u / %u MB\n", ctx[0x50 / 4] >> 20, ctx[0x5c / 4] >> 20);
+            assert(ctx[0x50 / 4] == 256u << 20 && ctx[0x5c / 4] == 256u << 20);
+            assert((BYTE *)*Slot(heap, VT_HEAP_ALLOC) != g_core + 0x269ae0);
+            assert((BYTE *)*Slot(heap, VT_HEAP_FREE) != g_core + 0x269b50);
+            puts("Passed: CRYO_PHYSX_GPUHEAP=256 enlarges both GPU pools, pinned-pool gauge hooked");
+        } else {
+            puts("SKIP: no GPU pools");
+        }
+    }
     assert(*Slot(sdk, VT_SDK_CREATESCENE) != g_core + 0x130810);
     sd[0x24/4] = 0x3d23d70a; /* 0.04 */
     sd[0x28/4] = 1;
@@ -267,7 +323,7 @@ static void Smoke(void)
         ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
         release(sdk);
         SetEnvironmentVariableA("CRYO_PHYSX_STEP", "0");    /* off: game timing everywhere */
-        SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", NULL); /* default: no extra GPU compartments */
+        SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", NULL); /* default: one extra with 256 MB pools */
         again = create(0x02070300, NULL, NULL, sdkDesc, &error);
         assert(again == sdk);
         scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
@@ -275,23 +331,23 @@ static void Smoke(void)
         Timing(scene, VT_SCENE_GETTIMING, 0.04f, 1, NX_TIMESTEP_FIXED);
         comp = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATECOMPARTMENT))(scene, NULL, cd);
         if (comp) {
-            static unsigned n17[17];
-            static float p17[17][128][3];
-            void *f17[17];
+            static unsigned n17[33];
+            static float p17[33][128][3];
+            void *f17[33];
             unsigned k;
             ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
             Timing(comp, VT_COMPARTMENT_GETTIMING, 0.04f, 1, NX_TIMESTEP_FIXED);
-            /* By default the 17th fluid goes to the CPU, not an extra GPU compartment. */
+            /* With 256 MB pools, by default fluids 17-32 go to one extra GPU compartment, the 33rd to the CPU. */
             fd[FLUIDDESC_FLAGS/4] |= NX_FF_HARDWARE;
             fd[FLUIDDESC_COMPARTMENT/4] = (unsigned)comp;
-            for (k = 0; k < 17; ++k) {
+            for (k = 0; k < 33; ++k) {
                 fd[0xb4/4] = (unsigned)&n17[k];
                 fd[0xb8/4] = (unsigned)p17[k];
                 f17[k] = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATEFLUID))(scene, NULL, fd);
-                assert(f17[k] && IsGpu(f17[k]) == (k < 16));
+                assert(f17[k] && IsGpu(f17[k]) == (k < 32));
             }
-            for (k = 0; k < 17; ++k) ((ReleaseScene)*Slot(scene, 0x1a4))(scene, NULL, f17[k]);
-            puts("Passed: by default the 17th fluid goes to the CPU");
+            for (k = 0; k < 33; ++k) ((ReleaseScene)*Slot(scene, 0x1a4))(scene, NULL, f17[k]);
+            puts("Passed: with 256 MB pools, by default 32 GPU fluids (one extra compartment), then the CPU");
         }
         ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
         release(sdk);
@@ -305,6 +361,7 @@ int main(void)
 {
     setbuf(stdout, NULL);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    PoolTable();
     Smoke();
     return 0;
 }
