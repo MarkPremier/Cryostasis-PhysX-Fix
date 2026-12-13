@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc12) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc13) ----");
 }
 
 static void LogLine(const char *msg)
@@ -188,7 +188,7 @@ typedef float (__fastcall *GetFloat)(void *, void *);
 typedef void (__fastcall *SetFloat)(void *, void *, float);
 typedef struct { unsigned *count; unsigned unused[15]; } ParticleData;
 typedef ParticleData *(__fastcall *GetWriteData)(void *, void *, ParticleData *);
-static PFN_Method1 g_origCreateScene, g_origCreateFluid;
+static PFN_Method1 g_origCreateScene, g_origCreateFluid, g_origCreateCompartment;
 static ReleaseScene g_origReleaseScene;
 static BYTE *g_core;
 static BOOL g_profile, g_compare, g_predict;
@@ -330,6 +330,7 @@ typedef struct SceneState {
     struct SceneState *next;
     void *scene, *cpu, *extra[EXTRA_GPU];
     unsigned peak, peakGpu, fallbacks, predicted, retries, failed, unknown, created, extraFluids, extras, poolRefusals;
+    BOOL prepared, cpuTimed, extraTimed[EXTRA_GPU];
     /* Live GPU fluids and the compartment each one is in. */
     struct { void *fluid, *comp; } gpu[MAX_TRACKED];
     unsigned tracked;
@@ -775,6 +776,56 @@ static void CopyTiming(void *from, void *to)
     ((PFN_SetTiming)*Slot(to, VT_COMPARTMENT_SETTIMING))(to, NULL, step, iter, method);
 }
 
+/* Our compartments, made with the original createCompartment (not the hook). */
+static void *NewCompartment(SceneState *s, unsigned device)
+{
+    unsigned cd[7] = {NX_SCT_FLUID, device, 0x42c80000, 8, 8, 0, 0x3f800000};
+    PFN_Method1 create = g_origCreateCompartment ? g_origCreateCompartment
+                                                 : (PFN_Method1)*Slot(s->scene, VT_SCENE_CREATECOMPARTMENT);
+    void *comp = create(s->scene, NULL, cd);
+    return comp && Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, Hook_CompSetTiming) ? comp : NULL;
+}
+
+static BOOL MakeExtra(SceneState *s, unsigned i, const char *when)
+{
+    void *comp = NewCompartment(s, NX_DC_GPU_AUTO);
+    unsigned usedMb, freeMb;
+    char msg[256], pool[96];
+    if (!comp) return FALSE;
+    s->extra[i] = comp;
+    ++s->extras;
+    AddressSpace(&usedMb, &freeMb);
+    PoolText(pool, sizeof(pool));
+    sprintf_s(msg, sizeof(msg), "Extra GPU fluid compartment %u created %s (%p), memory %u MB used, largest free %u MB%s",
+              i + 1, when, comp, usedMb, freeMb, pool);
+    LogLine(msg);
+    return TRUE;
+}
+
+/* A new compartment while fluids simulate can crash PhysX's GPU thread: in the
+ * Chronos fight, creating the CPU compartment beside two GPU ones did (access
+ * violation at PhysXCore+27a70b on the simulation thread). So the fix makes its
+ * compartments at level load, right after the game makes its GPU fluid
+ * compartment, and copies that compartment's timing when each is first used. */
+static void *__fastcall Hook_CreateCompartment(void *scene, void *edx, const void *desc)
+{
+    void *comp = g_origCreateCompartment(scene, edx, desc);
+    const unsigned *d = desc;
+    SceneState *s;
+    if (comp && d && d[0] == NX_SCT_FLUID && d[1] != NX_DC_CPU && (s = FindScene(scene)) != NULL && !s->prepared) {
+        unsigned i;
+        char msg[160];
+        s->prepared = TRUE;
+        s->cpu = NewCompartment(s, NX_DC_CPU);
+        for (i = 0; i < g_multiGpu && i < EXTRA_GPU && PoolRoom(50); ++i)
+            if (!MakeExtra(s, i, "at load")) break;
+        sprintf_s(msg, sizeof(msg), "Game GPU fluid compartment %p: CPU overflow compartment %s, %u extra GPU",
+                  comp, s->cpu ? "ready" : "FAILED", s->extras);
+        LogLine(msg);
+    }
+    return comp;
+}
+
 /* PhysX 2.7.3 allows 16 GPU fluids per compartment, not per scene, so a full
  * game compartment can overflow into extra GPU compartments of the same kind. */
 static void *TryExtraGPU(SceneState *s, const void *desc, void *game)
@@ -782,8 +833,9 @@ static void *TryExtraGPU(SceneState *s, const void *desc, void *game)
     unsigned copy[FLUIDDESC_SIZE / 4], i;
     for (i = 0; i < g_multiGpu && i < EXTRA_GPU; ++i) {
         void *fluid;
-        /* A new compartment only with the pinned pool at most half full, a fluid in
-         * an existing one at most three quarters: the pool grows after creation. */
+        /* A new compartment only with the pinned pool's peak at most half full, a
+         * fluid in an existing one at most three quarters. Prepared compartments
+         * are never added mid-level. */
         if (!PoolRoom(s->extra[i] ? 75 : 50)) {
             char msg[160], pool[96];
             if (++s->poolRefusals == 1) {
@@ -793,25 +845,12 @@ static void *TryExtraGPU(SceneState *s, const void *desc, void *game)
             }
             return NULL;
         }
-        if (!s->extra[i]) {
-            unsigned cd[7] = {NX_SCT_FLUID, NX_DC_GPU_AUTO, 0x42c80000, 8, 8, 0, 0x3f800000};
-            void *comp = ((PFN_Method1)*Slot(s->scene, VT_SCENE_CREATECOMPARTMENT))(s->scene, NULL, cd);
-            char msg[240];
-            if (!comp || !Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, Hook_CompSetTiming)) return NULL;
-            CopyTiming(game, comp);
-            s->extra[i] = comp;
-            ++s->extras;
-            {
-                unsigned usedMb, freeMb;
-                char pool[96];
-                AddressSpace(&usedMb, &freeMb);
-                PoolText(pool, sizeof(pool));
-                sprintf_s(msg, sizeof(msg), "Extra GPU fluid compartment %u created (%p), memory %u MB used, largest free %u MB%s",
-                          i + 1, comp, usedMb, freeMb, pool);
-            }
-            LogLine(msg);
-        }
+        if (!s->extra[i] && (s->prepared || !MakeExtra(s, i, "mid-level"))) return NULL;
         if (g_predict && CountIn(s, s->extra[i]) >= GPU_LIMIT) continue;
+        if (!s->extraTimed[i]) {
+            CopyTiming(game, s->extra[i]);
+            s->extraTimed[i] = TRUE;
+        }
         memcpy(copy, desc, sizeof(copy));
         copy[FLUIDDESC_COMPARTMENT / 4] = (unsigned)s->extra[i];
         fluid = g_origCreateFluid(s->scene, NULL, copy);
@@ -829,15 +868,12 @@ static void *TryExtraGPU(SceneState *s, const void *desc, void *game)
 static void *TryCPU(SceneState *s, const void *desc)
 {
     unsigned copy[FLUIDDESC_SIZE / 4];
-    if (!s->cpu) {
-        unsigned cd[7] = {NX_SCT_FLUID, NX_DC_CPU, 0x42c80000, 8, 8, 0, 0x3f800000};
-        PFN_Method1 create = (PFN_Method1)*Slot(s->scene, VT_SCENE_CREATECOMPARTMENT);
-        void *comp = create(s->scene, NULL, cd);
-        if (!comp || !Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, Hook_CompSetTiming)) return NULL;
+    if (!s->cpu && !(s->cpu = NewCompartment(s, NX_DC_CPU))) return NULL;
+    if (!s->cpuTimed) {
         /* Step CPU fluids exactly like the GPU compartment they overflow from
          * (by default both inherit the scene's timing). */
-        CopyTiming((void *)((const unsigned *)desc)[FLUIDDESC_COMPARTMENT / 4], comp);
-        s->cpu = comp;
+        CopyTiming((void *)((const unsigned *)desc)[FLUIDDESC_COMPARTMENT / 4], s->cpu);
+        s->cpuTimed = TRUE;
     }
     memcpy(copy, desc, sizeof(copy));
     copy[FLUIDDESC_FLAGS / 4] &= ~NX_FF_HARDWARE;
@@ -941,7 +977,7 @@ static void *__fastcall Hook_CreateScene(void *sdk, void *edx, const void *desc)
     if (*(BYTE **)scene != g_core + 0x2b9a44 ||
         !Matches(scene, VT_SCENE_COUNT, 0x13cee0, NULL) ||
         !Matches(scene, VT_SCENE_FLUIDS, 0x13cef0, NULL) ||
-        !Matches(scene, VT_SCENE_CREATECOMPARTMENT, 0x139280, NULL)) {
+        !Matches(scene, VT_SCENE_CREATECOMPARTMENT, 0x139280, Hook_CreateCompartment)) {
         LogLine("Unknown scene layout, forwarding unchanged");
         return scene;
     }
@@ -957,6 +993,8 @@ static void *__fastcall Hook_CreateScene(void *sdk, void *edx, const void *desc)
         s = NULL;
         LogLine("ERROR: unknown createFluid slot");
     }
+    if (s && !Patch(scene, VT_SCENE_CREATECOMPARTMENT, 0x139280, Hook_CreateCompartment, (void **)&g_origCreateCompartment))
+        LogLine("Unknown createCompartment slot, compartments made on demand");
     timing = s && Matches(scene, VT_SCENE_GETTIMING, 0x139e60, NULL) &&
              Patch(scene, VT_SCENE_SETTIMING, 0x139dc0, Hook_SetTiming, (void **)&g_origSetTiming);
     if (timing && !(Patch(scene, VT_SCENE_SIMULATE, 0x13f260, Hook_Simulate, (void **)&g_origSimulate) &&

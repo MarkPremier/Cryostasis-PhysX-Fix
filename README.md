@@ -49,7 +49,9 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
    large-address-aware flag on `Cryostasis.exe`) the proxy sets both pools to 256 MB,
    measures the pinned pool, and adds one extra GPU compartment (32 GPU fluids) only
    while the pool's peak use leaves room: at most half full for a new compartment, three quarters for
-   another fluid in it. Otherwise overflow goes to the CPU. With 2 GB, which includes
+   another fluid in it. Otherwise overflow goes to the CPU. The fix makes its CPU and extra GPU compartments while the
+   level loads, right after the game makes its own: creating one mid-fight, while
+   fluids simulate, crashed PhysX's GPU thread. With 2 GB, which includes
    the Steam exe, whose DRM refuses that flag, the pools stay at 128 MB and there are no
    extra compartments. The log's first line shows `multigpu=`, the address space and
    the pool size; the timeline shows how full the pool is.

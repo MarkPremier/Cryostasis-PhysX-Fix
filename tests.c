@@ -332,7 +332,18 @@ static void Smoke(void)
         scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
         assert(scene);
         Timing(scene, VT_SCENE_GETTIMING, 0.04f, 1, NX_TIMESTEP_FIXED);
-        comp = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATECOMPARTMENT))(scene, NULL, cd);
+        {
+            void *comps[8];
+            unsigned it = 0, before = ((unsigned (__fastcall *)(void *, void *, void **, unsigned, unsigned *))
+                                      *Slot(scene, 0x58))(scene, NULL, comps, 8, &it), after;
+            comp = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATECOMPARTMENT))(scene, NULL, cd);
+            it = 0;
+            after = ((unsigned (__fastcall *)(void *, void *, void **, unsigned, unsigned *))
+                     *Slot(scene, 0x58))(scene, NULL, comps, 8, &it);
+            /* No fluid yet: the game's compartment, the CPU one and one extra GPU one. */
+            assert(!comp || after == before + 3);
+            if (comp) puts("Passed: the fix's CPU and extra GPU compartments are made at load, beside the game's");
+        }
         if (comp) {
             static unsigned n17[33];
             static float p17[33][128][3];
