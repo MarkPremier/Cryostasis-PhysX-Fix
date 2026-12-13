@@ -41,9 +41,10 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
    its own copy of the scene in the game's memory. The Steam exe can only use 2 GB, and
    in a long Chronos fight a third GPU compartment ran it out of memory and it crashed
    inside PhysX. So the proxy uses extra GPU compartments only when the game can use
-   4 GB: set the large-address-aware flag on `Cryostasis.exe` (the 4 GB patch, as on
-   PCGamingWiki). Otherwise overflow goes to the CPU as above. The log's first line shows
-   `multigpu=1` and `address space 4096 MB` when it's active.
+   4 GB, i.e. when `Cryostasis.exe` has the large-address-aware flag (the 4 GB patch).
+   The Steam exe is wrapped in Steam's DRM, which refuses to start once that flag is set,
+   so on the Steam version overflow always goes to the CPU as above. The log's first line
+   shows `multigpu=1` and `address space 4096 MB` when extra GPU compartments are active.
 2. **Stutter fix.** The game re-applies each spark fluid's whole physics setup (stiffness,
    viscosity, damping, restitution, adhesion, collision response) for every particle it
    adds. Some of the values are invalid: `setViscosity(0)` alone ran about 19,000 times in
