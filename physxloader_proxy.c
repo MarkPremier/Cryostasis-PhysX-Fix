@@ -449,13 +449,21 @@ static void __fastcall Hook_SetTiming(void *scene, void *edx, float step, unsign
 
 /* Every 10 s while fluids exist or frames are slow: frame rate, worst frame,
  * physics steps, time the game spent in simulate/fetchResults, live fluids. */
-/* The game is 32-bit and not large-address-aware: 2 GB of address space. */
+/* The Steam exe is 32-bit and not large-address-aware: 2 GB of address space,
+ * or 4 GB on 64-bit Windows once the LAA flag is set (PCGamingWiki's fix). */
+static SIZE_T AddressLimit(void)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (SIZE_T)si.lpMaximumApplicationAddress;
+}
+
 static void AddressSpace(unsigned *usedMb, unsigned *largestFreeMb)
 {
     MEMORY_BASIC_INFORMATION m;
     BYTE *p = (BYTE *)0x10000;
-    SIZE_T used = 0, largest = 0;
-    while ((SIZE_T)p < 0x80000000u && VirtualQuery(p, &m, sizeof(m)) == sizeof(m)) {
+    SIZE_T used = 0, largest = 0, limit = AddressLimit();
+    while ((SIZE_T)p < limit && VirtualQuery(p, &m, sizeof(m)) == sizeof(m)) {
         if (m.State == MEM_FREE) { if (m.RegionSize > largest) largest = m.RegionSize; }
         else used += m.RegionSize;
         p = (BYTE *)m.BaseAddress + m.RegionSize;
@@ -807,7 +815,7 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     void *sdk;
     BYTE *core;
     BOOL ok;
-    char msg[128];
+    char msg[192];
     EnsureInit();
     sdk = ((PFN_CreateSDK)g_fn[1])(ver, alloc, out, desc, err);
     core = (BYTE *)GetModuleHandleA("PhysXCore.dll");
@@ -821,9 +829,10 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     g_profile = Enabled("CRYO_PHYSX_PROFILE", FALSE);
     g_compare = Enabled("CRYO_PHYSX_COMPARE", TRUE);
     g_predict = Enabled("CRYO_PHYSX_PREDICT", TRUE);
-    /* Off by default: in the Chronos fight a third GPU compartment ran the 32-bit
-     * game out of memory (CpuHeapMalloc failure in PhysX's GPU mirroring). */
-    g_multiGpu = Enabled("CRYO_PHYSX_MULTIGPU", FALSE);
+    /* With 2 GB, a third GPU compartment ran the game out of memory in the Chronos
+     * fight (CpuHeapMalloc failure in PhysX's GPU mirroring), so extra GPU
+     * compartments are on by default only when the game has 4 GB (LAA flag). */
+    g_multiGpu = Enabled("CRYO_PHYSX_MULTIGPU", AddressLimit() > 0x80000000u);
     {
         char value[8];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_STEP", value, sizeof(value));
@@ -841,9 +850,10 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     ok = Patch(sdk, VT_SDK_RELEASESCENE, 0x12f080, Hook_ReleaseScene, (void **)&g_origReleaseScene) &&
          Patch(sdk, VT_SDK_CREATESCENE, 0x130810, Hook_CreateScene, (void **)&g_origCreateScene);
     ReleaseSRWLockExclusive(&g_lock);
-    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d multigpu=%d profile=%d step=%u%s",
+    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d multigpu=%d profile=%d step=%u%s address space %u MB",
               ok, g_compare, g_predict, g_multiGpu, g_profile, g_stepHz,
-              !g_stepHz ? " (game timing)" : g_stepScene ? " (scene+fluids)" : " (fluids)");
+              !g_stepHz ? " (game timing)" : g_stepScene ? " (scene+fluids)" : " (fluids)",
+              (unsigned)((AddressLimit() >> 20) + 1));
     LogLine(msg);
     return sdk;
 }

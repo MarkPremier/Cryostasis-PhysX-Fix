@@ -37,10 +37,13 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
    compartment with the same timing. Slots free up again as fluids are released.
    Nothing is removed or scaled down.
 
-   PhysX would also accept more GPU fluids in extra compartments (`CRYO_PHYSX_MULTIGPU=1`,
-   up to 64), but each one keeps its own GPU-side copy of the scene in the game's 2 GB
-   address space. In a long Chronos fight a third GPU compartment ran the game out of
-   memory and it crashed inside PhysX, so this is off by default and experimental.
+   PhysX also accepts more GPU fluids in extra compartments, up to 64, but each one keeps
+   its own copy of the scene in the game's memory. The Steam exe can only use 2 GB, and
+   in a long Chronos fight a third GPU compartment ran it out of memory and it crashed
+   inside PhysX. So the proxy uses extra GPU compartments only when the game can use
+   4 GB: set the large-address-aware flag on `Cryostasis.exe` (the 4 GB patch, as on
+   PCGamingWiki). Otherwise overflow goes to the CPU as above. The log's first line shows
+   `multigpu=1` and `address space 4096 MB` when it's active.
 2. **Stutter fix.** The game re-applies each spark fluid's whole physics setup (stiffness,
    viscosity, damping, restitution, adhesion, collision response) for every particle it
    adds. Some of the values are invalid: `setViscosity(0)` alone ran about 19,000 times in
@@ -114,7 +117,7 @@ That's useful for bug reports.
 |---|---|---|
 | `CRYO_PHYSX_COMPARE` | 1 | Skip setter calls that don't change the value. `0` forwards them. |
 | `CRYO_PHYSX_PREDICT` | 1 | Skip compartments already holding 16 GPU fluids. `0` tries each one in turn. |
-| `CRYO_PHYSX_MULTIGPU` | 0 | Experimental, can crash (out of memory): `1` overflows into up to three extra GPU compartments before the CPU. |
+| `CRYO_PHYSX_MULTIGPU` | 1 with 4 GB, else 0 | Overflow into up to three extra GPU compartments before the CPU. Forcing `1` without the 4 GB patch can crash (out of memory). |
 | `CRYO_PHYSX_PROFILE` | 0 | `1` adds per-setter counts, particle counts and creation timings to the log. |
 | `CRYO_PHYSX_STEP` | fluids at 60 | `0` keeps the game's own fluid timing (25 Hz). A rate in Hz (30–240) uses that rate for fluids and also splits any coarser scene step. |
 
