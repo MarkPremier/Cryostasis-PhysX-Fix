@@ -132,7 +132,7 @@ static void Overflow(void *scene, unsigned *fd)
         assert((BYTE *)*Slot(comp, VT_COMPARTMENT_SETTIMING) != g_core + 0x151650);
         ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
         Timing(comp, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
-        puts("Passed: compartment setTiming is rescaled by CRYO_PHYSX_STEP");
+        puts("Passed: the game's 0.04 s fluid step becomes 1/60 s by default");
     }
     drop(scene, NULL, items[4]);
     fd[0xb4/4] = (unsigned)&counts[4];
@@ -157,7 +157,7 @@ static void Smoke(void)
     release = (void (__cdecl *)(void *))GetProcAddress(dll, "NxReleasePhysicsSDK");
     if (!GetEnvironmentVariableA("CRYO_PHYSX_PROFILE", NULL, 0))
         SetEnvironmentVariableA("CRYO_PHYSX_PROFILE", "1");
-    SetEnvironmentVariableA("CRYO_PHYSX_STEP", "60");
+    SetEnvironmentVariableA("CRYO_PHYSX_STEP", NULL);   /* default: 60 Hz fluids only */
     sdk = create(0x02070300, NULL, NULL, sdkDesc, &error);
     printf("SDK %p error %u\n", sdk, error);
     assert(sdk);
@@ -170,7 +170,12 @@ static void Smoke(void)
     scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
     printf("Scene %p\n", scene);
     assert(scene && *Slot(scene, VT_SCENE_CREATEFLUID) != g_core + 0x141600);
-    SceneTiming(scene);
+    /* By default the scene keeps the game's timing. */
+    Timing(scene, VT_SCENE_GETTIMING, 0.04f, 1, NX_TIMESTEP_FIXED);
+    ((PFN_SetTiming)*Slot(scene, VT_SCENE_SETTIMING))(scene, NULL, 1 / 30.0f, 2, NX_TIMESTEP_FIXED);
+    Timing(scene, VT_SCENE_GETTIMING, 1 / 30.0f, 2, NX_TIMESTEP_FIXED);
+    ((PFN_SetTiming)*Slot(scene, VT_SCENE_SETTIMING))(scene, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
+    puts("Passed: default leaves the scene timing alone");
     fd[0x40/4] = 128;
     fd[0x48/4] = 0x41200000; /* 10 */
     fd[0x4c/4] = 0x447a0000; /* 1000 */
@@ -235,6 +240,33 @@ static void Smoke(void)
     assert(scene);
     assert(!((GetCount)*Slot(scene, VT_SCENE_COUNT))(scene, NULL));
     ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
+    {
+        /* The option is read on each NxCreatePhysicsSDK call. */
+        void *again, *comp;
+        unsigned cd[7] = {1, 0xffff0001, 0x42c80000, 8, 8, 0, 0x3f800000};
+        SetEnvironmentVariableA("CRYO_PHYSX_STEP", "60");   /* explicit: scene too */
+        again = create(0x02070300, NULL, NULL, sdkDesc, &error);
+        assert(again == sdk);
+        scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
+        assert(scene);
+        SceneTiming(scene);
+        ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
+        release(sdk);
+        SetEnvironmentVariableA("CRYO_PHYSX_STEP", "0");    /* off: game timing everywhere */
+        again = create(0x02070300, NULL, NULL, sdkDesc, &error);
+        assert(again == sdk);
+        scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
+        assert(scene);
+        Timing(scene, VT_SCENE_GETTIMING, 0.04f, 1, NX_TIMESTEP_FIXED);
+        comp = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATECOMPARTMENT))(scene, NULL, cd);
+        if (comp) {
+            ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
+            Timing(comp, VT_COMPARTMENT_GETTIMING, 0.04f, 1, NX_TIMESTEP_FIXED);
+        }
+        ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
+        release(sdk);
+        puts("Passed: CRYO_PHYSX_STEP=60 covers the scene, 0 keeps the game's timing");
+    }
     release(sdk);
     puts("Real PhysX SDK test passed");
 }

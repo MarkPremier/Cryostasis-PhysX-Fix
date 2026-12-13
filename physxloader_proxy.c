@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc4) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc5) ----");
 }
 
 static void LogLine(const char *msg)
@@ -187,7 +187,8 @@ static PFN_Method1 g_origCreateScene, g_origCreateFluid;
 static ReleaseScene g_origReleaseScene;
 static BYTE *g_core;
 static BOOL g_profile, g_compare, g_predict;
-static unsigned g_stepHz;           /* CRYO_PHYSX_STEP; 0 keeps the game's step */
+static unsigned g_stepHz;           /* fluid step rate; 0 keeps the game's step */
+static BOOL g_stepScene;            /* CRYO_PHYSX_STEP given: also rescale the scene */
 static PFN_SetTiming g_origSetTiming, g_origCompSetTiming;
 static PFN_Simulate g_origSimulate;
 static LONG g_timingLogs;
@@ -402,8 +403,11 @@ static void LogTiming(const char *what, const void *obj, float step, unsigned it
     LogLine(msg);
 }
 
-/* CRYO_PHYSX_STEP=N splits a fixed step longer than 1/N s into 1/N s steps.
- * maxIter grows so a frame can still catch up the same amount of time. */
+/* Split a fixed step longer than 1/g_stepHz s into 1/g_stepHz s steps.
+ * maxIter grows so a frame can still catch up the same amount of time.
+ * By default this applies to fluid compartments at 60 Hz (the Steam game
+ * steps fluids at 0.04 s = 25 Hz); CRYO_PHYSX_STEP=N picks N Hz and also
+ * covers the scene, CRYO_PHYSX_STEP=0 keeps the game's timing. */
 static BOOL Rescale(float *step, unsigned *iter, unsigned method)
 {
     float target, steps;
@@ -423,10 +427,10 @@ static void __fastcall Hook_SetTiming(void *scene, void *edx, float step, unsign
 {
     float newStep = step;
     unsigned newIter = iter;
-    BOOL changed = Rescale(&newStep, &newIter, method);
+    BOOL changed = g_stepScene && Rescale(&newStep, &newIter, method);
     if (InterlockedIncrement(&g_timingLogs) <= 32) {
         LogTiming("Game set scene", scene, step, iter, method);
-        if (changed) LogTiming("  CRYO_PHYSX_STEP applied to", scene, newStep, newIter, method);
+        if (changed) LogTiming("  finer step applied to", scene, newStep, newIter, method);
     }
     g_origSetTiming(scene, edx, newStep, newIter, method);
 }
@@ -462,7 +466,7 @@ static void __fastcall Hook_CompSetTiming(void *comp, void *edx, float step, uns
     BOOL changed = Rescale(&newStep, &newIter, method);
     if (changed && InterlockedIncrement(&g_timingLogs) <= 32) {
         LogTiming("Game set compartment", comp, step, iter, method);
-        LogTiming("  CRYO_PHYSX_STEP applied to", comp, newStep, newIter, method);
+        LogTiming("  finer step applied to", comp, newStep, newIter, method);
     }
     g_origCompSetTiming(comp, edx, newStep, newIter, method);
 }
@@ -521,7 +525,7 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
         LogTiming("GPU fluid compartment", comp, step, iter, method);
         if (Rescale(&step, &iter, method)) {
             ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, step, iter, method);
-            LogTiming("  CRYO_PHYSX_STEP applied to", comp, step, iter, method);
+            LogTiming("  finer step applied to", comp, step, iter, method);
         }
     }
     predict = hardware && g_predict && s->confirmed && gpu == GPU_LIMIT && comp == s->fullCompartment;
@@ -618,9 +622,9 @@ static void *__fastcall Hook_CreateScene(void *sdk, void *edx, const void *desc)
         unsigned iter, method, sub;
         ((PFN_GetTiming)*Slot(scene, VT_SCENE_GETTIMING))(scene, NULL, &step, &iter, &method, &sub);
         LogTiming("Scene", scene, step, iter, method);
-        if (Rescale(&step, &iter, method)) {
+        if (g_stepScene && Rescale(&step, &iter, method)) {
             g_origSetTiming(scene, NULL, step, iter, method);
-            LogTiming("  CRYO_PHYSX_STEP applied to", scene, step, iter, method);
+            LogTiming("  finer step applied to", scene, step, iter, method);
         }
     }
     return scene;
@@ -663,14 +667,23 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     {
         char value[8];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_STEP", value, sizeof(value));
-        g_stepHz = n && n < sizeof(value) ? (unsigned)atoi(value) : 0;
-        if (g_stepHz < 30 || g_stepHz > 240) g_stepHz = 0;
+        unsigned hz = n && n < sizeof(value) ? (unsigned)atoi(value) : 60;
+        g_stepScene = FALSE;
+        if (n == 1 && *value == '0') {
+            g_stepHz = 0;                      /* game's own timing */
+        } else if (n && hz >= 30 && hz <= 240) {
+            g_stepHz = hz;
+            g_stepScene = TRUE;
+        } else {
+            g_stepHz = 60;                     /* default: fluids only */
+        }
     }
     ok = Patch(sdk, VT_SDK_RELEASESCENE, 0x12f080, Hook_ReleaseScene, (void **)&g_origReleaseScene) &&
          Patch(sdk, VT_SDK_CREATESCENE, 0x130810, Hook_CreateScene, (void **)&g_origCreateScene);
     ReleaseSRWLockExclusive(&g_lock);
-    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d profile=%d step=%u",
-              ok, g_compare, g_predict, g_profile, g_stepHz);
+    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d profile=%d step=%u%s",
+              ok, g_compare, g_predict, g_profile, g_stepHz,
+              !g_stepHz ? " (game timing)" : g_stepScene ? " (scene+fluids)" : " (fluids)");
     LogLine(msg);
     return sdk;
 }

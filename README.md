@@ -49,9 +49,15 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
 
    Physics behaves exactly as before. In the test suite, 800,000 repeated setter calls
    take about 5 ms instead of 28 ms.
-3. **Matching timing for CPU fluids.** Overflow fluids on the CPU step with the same
+3. **Smooth fluid effects.** The game steps the whole scene at 60 Hz but gives its GPU
+   fluids (sparks, water) a separate fixed 0.04 s step, so they only move 25 times a
+   second and look choppy at 60 fps. The proxy runs them in 1/60 s steps instead, with up
+   to three steps a frame to cover the same catch-up time, and keeps that if the game
+   resets the timing on a level load. That's about 2.4× the fluid simulation work; on an
+   RTX GPU the game still held 60 fps. `CRYO_PHYSX_STEP=0` turns this off.
+4. **Matching timing for CPU fluids.** Overflow fluids on the CPU step with the same
    timing as the GPU compartment they overflow from.
-4. **No wasted GPU attempts.** Once a scene has confirmed that all 16 GPU slots are full,
+5. **No wasted GPU attempts.** Once a scene has confirmed that all 16 GPU slots are full,
    further fluids go straight to the CPU compartment instead of failing on the GPU first.
    It counts the live GPU fluids from the scene itself at each request, so a released slot
    is used again immediately. If the direct CPU route ever fails, the old GPU-then-CPU path
@@ -101,7 +107,7 @@ That's useful for bug reports.
 | `CRYO_PHYSX_COMPARE` | 1 | Skip setter calls that don't change the value. `0` forwards them. |
 | `CRYO_PHYSX_PREDICT` | 1 | Send fluids straight to the CPU once the GPU is confirmed full. `0` always tries the GPU first. |
 | `CRYO_PHYSX_PROFILE` | 0 | `1` adds per-setter counts, particle counts and creation timings to the log. |
-| `CRYO_PHYSX_STEP` | off | Experimental. A physics rate in Hz (30–240), e.g. `60`. Splits any longer fixed physics step into steps of that size. The Steam version runs the scene at 60 Hz but its GPU fluids at 25 Hz (0.04 s steps), so fluid effects look choppy at high frame rates; `60` makes them update every frame at 60 fps, at about 2.4× the fluid simulation cost. |
+| `CRYO_PHYSX_STEP` | fluids at 60 | `0` keeps the game's own fluid timing (25 Hz). A rate in Hz (30–240) uses that rate for fluids and also splits any coarser scene step. |
 
 From Steam you can set one with the launch option `cmd /c "set CRYO_PHYSX_PROFILE=1&& %command%"`.
 
