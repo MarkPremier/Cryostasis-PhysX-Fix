@@ -49,7 +49,9 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
 
    Physics behaves exactly as before. In the test suite, 800,000 repeated setter calls
    take about 5 ms instead of 28 ms.
-3. **No wasted GPU attempts.** Once a scene has confirmed that all 16 GPU slots are full,
+3. **Matching timing for CPU fluids.** Overflow fluids on the CPU step with the same
+   timing as the GPU compartment they overflow from.
+4. **No wasted GPU attempts.** Once a scene has confirmed that all 16 GPU slots are full,
    further fluids go straight to the CPU compartment instead of failing on the GPU first.
    It counts the live GPU fluids from the scene itself at each request, so a released slot
    is used again immediately. If the direct CPU route ever fails, the old GPU-then-CPU path
@@ -86,6 +88,7 @@ ends or the game exits:
 - the peak live fluids and peak GPU fluids;
 - how many went to the CPU (and how many of those skipped the GPU attempt);
 - any creation failures and invalid calls dropped;
+- the physics step the game uses, and any changes it makes to it;
 - any crash exception addresses.
 
 That's useful for bug reports.
@@ -97,6 +100,7 @@ That's useful for bug reports.
 | `CRYO_PHYSX_COMPARE` | 1 | Skip setter calls that don't change the value. `0` forwards them. |
 | `CRYO_PHYSX_PREDICT` | 1 | Send fluids straight to the CPU once the GPU is confirmed full. `0` always tries the GPU first. |
 | `CRYO_PHYSX_PROFILE` | 0 | `1` adds per-setter counts, particle counts and creation timings to the log. |
+| `CRYO_PHYSX_STEP` | off | Experimental. A physics rate in Hz (30–240), e.g. `60`. Splits the game's fixed physics step into smaller steps so effects move more smoothly, at a higher physics cost. |
 
 From Steam you can set one with the launch option `cmd /c "set CRYO_PHYSX_PROFILE=1&& %command%"`.
 

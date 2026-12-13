@@ -1,6 +1,7 @@
 /* x86 smoke test. Exercise the built DLL through its public loader exports. */
 #include "physxloader_proxy.c"
 #include <assert.h>
+#include <math.h>
 
 static BOOL IsGpu(void *f)
 {
@@ -27,6 +28,34 @@ static void Benchmark(void *fluid)
     }
 }
 
+static void Timing(void *obj, unsigned off, float step, unsigned iter, unsigned method)
+{
+    float t = -1;
+    unsigned i = 99, m = 99, sub;
+    ((PFN_GetTiming)*Slot(obj, off))(obj, NULL, &t, &i, &m, &sub);
+    if (fabsf(t - step) > 1e-6f || i != iter || m != method) {
+        printf("FAIL: timing %g/%u/%u, expected %g/%u/%u\n", t, i, m, step, iter, method);
+        assert(0);
+    }
+}
+
+static void SceneTiming(void *scene)
+{
+    PFN_SetTiming set = (PFN_SetTiming)*Slot(scene, VT_SCENE_SETTIMING);
+    assert((BYTE *)set != g_core + 0x139dc0);
+    /* CRYO_PHYSX_STEP=60: the game's 0.04 s x1 becomes 1/60 s x3 at creation. */
+    Timing(scene, VT_SCENE_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
+    set(scene, NULL, 1 / 30.0f, 2, NX_TIMESTEP_FIXED);
+    Timing(scene, VT_SCENE_GETTIMING, 1 / 60.0f, 4, NX_TIMESTEP_FIXED);
+    set(scene, NULL, 0.01f, 5, NX_TIMESTEP_FIXED);      /* already finer: unchanged */
+    Timing(scene, VT_SCENE_GETTIMING, 0.01f, 5, NX_TIMESTEP_FIXED);
+    set(scene, NULL, 0.04f, 2, 1);                       /* variable: unchanged */
+    Timing(scene, VT_SCENE_GETTIMING, 0.04f, 2, 1);
+    set(scene, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
+    Timing(scene, VT_SCENE_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
+    puts("Passed: scene timing hook and CRYO_PHYSX_STEP rescaling");
+}
+
 static void Overflow(void *scene, unsigned *fd)
 {
     unsigned cd[7] = {1, 0xffff0001, 0x42c80000, 8, 8, 0, 0x3f800000};
@@ -38,6 +67,8 @@ static void Overflow(void *scene, unsigned *fd)
     unsigned counts[24] = {0};
     float positions[24][128][3];
     if (!comp) { puts("SKIP: no hardware compartment"); return; }
+    /* A distinctive GPU compartment timing, which the CPU overflow must copy. */
+    ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.025f, 2, NX_TIMESTEP_FIXED);
     fd[FLUIDDESC_FLAGS/4] |= NX_FF_HARDWARE;
     fd[FLUIDDESC_COMPARTMENT/4] = (unsigned)comp;
     for (i = 0; i < ARRAYSIZE(items); ++i) {
@@ -67,6 +98,17 @@ static void Overflow(void *scene, unsigned *fd)
             }
         }
     }
+    {
+        /* getCompartmentArray(buffer, size, iterator). The fix's CPU compartment is
+         * the newest one (an earlier smoke-test fluid may have made an implicit one). */
+        void *comps[8] = {0};
+        unsigned it = 0, n = ((unsigned (__fastcall *)(void *, void *, void **, unsigned, unsigned *))
+                              *Slot(scene, 0x58))(scene, NULL, comps, 8, &it);
+        assert(n >= 2 && n <= 8 && comps[n - 1] != comp);
+        Timing(comp, VT_COMPARTMENT_GETTIMING, 0.025f, 2, NX_TIMESTEP_FIXED);
+        Timing(comps[n - 1], VT_COMPARTMENT_GETTIMING, 0.025f, 2, NX_TIMESTEP_FIXED);
+        puts("Passed: CPU overflow compartment copies the GPU compartment's timing");
+    }
     drop(scene, NULL, items[4]);
     fd[0xb4/4] = (unsigned)&counts[4];
     fd[0xb8/4] = (unsigned)positions[4];
@@ -90,6 +132,7 @@ static void Smoke(void)
     release = (void (__cdecl *)(void *))GetProcAddress(dll, "NxReleasePhysicsSDK");
     if (!GetEnvironmentVariableA("CRYO_PHYSX_PROFILE", NULL, 0))
         SetEnvironmentVariableA("CRYO_PHYSX_PROFILE", "1");
+    SetEnvironmentVariableA("CRYO_PHYSX_STEP", "60");
     sdk = create(0x02070300, NULL, NULL, sdkDesc, &error);
     printf("SDK %p error %u\n", sdk, error);
     assert(sdk);
@@ -102,6 +145,7 @@ static void Smoke(void)
     scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
     printf("Scene %p\n", scene);
     assert(scene && *Slot(scene, VT_SCENE_CREATEFLUID) != g_core + 0x141600);
+    SceneTiming(scene);
     fd[0x40/4] = 128;
     fd[0x48/4] = 0x41200000; /* 10 */
     fd[0x4c/4] = 0x447a0000; /* 1000 */
