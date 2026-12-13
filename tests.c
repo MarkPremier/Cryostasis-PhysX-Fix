@@ -62,6 +62,7 @@ static void SceneTiming(void *scene)
         float step;
         unsigned iter, method, sub = 99, k;
         assert((BYTE *)sim != g_core + 0x13f260);
+        assert((BYTE *)fetch != g_core + 0x147d00);
         for (k = 0; k < 3; ++k) {
             sim(scene, NULL, 1 / 60.0f);
             assert(fetch(scene, NULL, 1, TRUE, NULL));
@@ -133,6 +134,18 @@ static void Overflow(void *scene, unsigned *fd)
         ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
         Timing(comp, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
         puts("Passed: the game's 0.04 s fluid step becomes 1/60 s by default");
+    }
+    {
+        /* 11 s of 60 Hz frames with 16 GPU + 8 CPU fluids live: one timeline line. */
+        PFN_Simulate sim = (PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE);
+        BOOL (__fastcall *fetch)(void *, void *, unsigned, BOOL, unsigned *) =
+            (BOOL (__fastcall *)(void *, void *, unsigned, BOOL, unsigned *))*Slot(scene, 0x1f0);
+        DWORD until = GetTickCount() + 11000;
+        while (GetTickCount() < until) {
+            sim(scene, NULL, 1 / 60.0f);
+            assert(fetch(scene, NULL, 1, TRUE, NULL));
+            Sleep(15);
+        }
     }
     drop(scene, NULL, items[4]);
     fd[0xb4/4] = (unsigned)&counts[4];

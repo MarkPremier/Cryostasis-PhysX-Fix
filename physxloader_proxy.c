@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc5) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc6) ----");
 }
 
 static void LogLine(const char *msg)
@@ -172,7 +172,9 @@ typedef void *(__cdecl *PFN_CreateSDK)(unsigned ver, void *alloc, void *out, con
 #define VT_SCENE_GETTIMING        0x104
 #define VT_COMPARTMENT_GETTIMING  0x01c
 #define VT_SCENE_SIMULATE         0x1e8
+#define VT_SCENE_FETCHRESULTS     0x1f0
 typedef void (__fastcall *PFN_Simulate)(void *, void *, float);
+typedef BOOL (__fastcall *PFN_FetchResults)(void *, void *, unsigned, BOOL, unsigned *);
 #define NX_TIMESTEP_FIXED         0
 #define NX_TIMESTEP_INHERIT       2
 typedef void (__fastcall *PFN_GetTiming)(void *, void *, float *, unsigned *, unsigned *, unsigned *);
@@ -191,6 +193,8 @@ static unsigned g_stepHz;           /* fluid step rate; 0 keeps the game's step 
 static BOOL g_stepScene;            /* CRYO_PHYSX_STEP given: also rescale the scene */
 static PFN_SetTiming g_origSetTiming, g_origCompSetTiming;
 static PFN_Simulate g_origSimulate;
+static PFN_FetchResults g_origFetchResults;
+static LARGE_INTEGER g_qpf;
 static LONG g_timingLogs;
 static SRWLOCK g_lock = SRWLOCK_INIT;
 
@@ -302,6 +306,9 @@ typedef struct SceneState {
     double simElapsed;
     LONGLONG simFirst, simLast;
     BOOL compartmentLogged;
+    /* 10 s timeline: frames, worst frame, time inside simulate and fetchResults */
+    LONGLONG winStart, winFrameMax, winSim, winFetch, winFetchMax;
+    unsigned winCalls, winSteps;
 } SceneState;
 static SceneState *g_scenes;
 
@@ -435,17 +442,50 @@ static void __fastcall Hook_SetTiming(void *scene, void *edx, float step, unsign
     g_origSetTiming(scene, edx, newStep, newIter, method);
 }
 
+/* Every 10 s while fluids exist or frames are slow: frame rate, worst frame,
+ * physics steps, time the game spent in simulate/fetchResults, live fluids. */
+static void Timeline(SceneState *s, LONGLONG now)
+{
+    double secs = (double)(now - s->winStart) / g_qpf.QuadPart, ms = 1000.0 / g_qpf.QuadPart;
+    unsigned live, gpu;
+    char msg[256];
+    if (secs < 10) return;
+    live = ((GetCount)*Slot(s->scene, VT_SCENE_COUNT))(s->scene, NULL);
+    gpu = Snapshot(s);
+    if (live || s->winCalls < secs * 55) {
+        sprintf_s(msg, sizeof(msg),
+            "  timeline: %.1f fps (worst frame %.0f ms), %.2f PhysX steps/frame, per frame: simulate %.2f ms, "
+            "fetchResults %.2f ms (worst %.0f ms), fluids GPU %u CPU %u",
+            s->winCalls / secs, s->winFrameMax * ms, s->winCalls ? (double)s->winSteps / s->winCalls : 0.0,
+            s->winCalls ? s->winSim * ms / s->winCalls : 0.0, s->winCalls ? s->winFetch * ms / s->winCalls : 0.0,
+            s->winFetchMax * ms, gpu, live - gpu);
+        LogLine(msg);
+    }
+    s->winStart = now;
+    s->winCalls = s->winSteps = 0;
+    s->winFrameMax = s->winSim = s->winFetch = s->winFetchMax = 0;
+}
+
 /* Record how often the game steps physics and how many PhysX substeps each call runs. */
 static void __fastcall Hook_Simulate(void *scene, void *edx, float elapsed)
 {
     SceneState *s = FindScene(scene);
     float step;
     unsigned iter, method, sub = 0;
-    LARGE_INTEGER now;
+    LARGE_INTEGER now, done;
+    QueryPerformanceCounter(&now);
+    if (s) {
+        if (s->simCalls && now.QuadPart - s->simLast > s->winFrameMax) s->winFrameMax = now.QuadPart - s->simLast;
+        if (!s->winStart) s->winStart = now.QuadPart;
+        else Timeline(s, now.QuadPart);   /* before simulate: the scene is idle */
+    }
     g_origSimulate(scene, edx, elapsed);
     if (!s) return;
+    QueryPerformanceCounter(&done);
+    s->winSim += done.QuadPart - now.QuadPart;
+    ++s->winCalls;
     ((PFN_GetTiming)*Slot(scene, VT_SCENE_GETTIMING))(scene, NULL, &step, &iter, &method, &sub);
-    QueryPerformanceCounter(&now);
+    s->winSteps += sub;
     if (!s->simCalls++) {
         s->simFirst = now.QuadPart;
         s->simMin = s->simMax = elapsed;
@@ -469,6 +509,21 @@ static void __fastcall Hook_CompSetTiming(void *comp, void *edx, float step, uns
         LogTiming("  finer step applied to", comp, newStep, newIter, method);
     }
     g_origCompSetTiming(comp, edx, newStep, newIter, method);
+}
+
+static BOOL __fastcall Hook_FetchResults(void *scene, void *edx, unsigned status, BOOL block, unsigned *error)
+{
+    SceneState *s = FindScene(scene);
+    LARGE_INTEGER a, b;
+    BOOL r;
+    QueryPerformanceCounter(&a);
+    r = g_origFetchResults(scene, edx, status, block, error);
+    QueryPerformanceCounter(&b);
+    if (s) {
+        s->winFetch += b.QuadPart - a.QuadPart;
+        if (b.QuadPart - a.QuadPart > s->winFetchMax) s->winFetchMax = b.QuadPart - a.QuadPart;
+    }
+    return r;
 }
 
 static void *TryCPU(SceneState *s, const void *desc)
@@ -614,8 +669,9 @@ static void *__fastcall Hook_CreateScene(void *sdk, void *edx, const void *desc)
     }
     timing = s && Matches(scene, VT_SCENE_GETTIMING, 0x139e60, NULL) &&
              Patch(scene, VT_SCENE_SETTIMING, 0x139dc0, Hook_SetTiming, (void **)&g_origSetTiming);
-    if (timing && !Patch(scene, VT_SCENE_SIMULATE, 0x13f260, Hook_Simulate, (void **)&g_origSimulate))
-        LogLine("Unknown simulate slot, physics step counts unavailable");
+    if (timing && !(Patch(scene, VT_SCENE_SIMULATE, 0x13f260, Hook_Simulate, (void **)&g_origSimulate) &&
+                    Patch(scene, VT_SCENE_FETCHRESULTS, 0x147d00, Hook_FetchResults, (void **)&g_origFetchResults)))
+        LogLine("Unknown simulate/fetchResults slot, physics timeline unavailable");
     ReleaseSRWLockExclusive(&g_lock);
     if (timing) {
         float step;
@@ -661,6 +717,7 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     }
     AcquireSRWLockExclusive(&g_lock);
     g_core = core;
+    QueryPerformanceFrequency(&g_qpf);
     g_profile = Enabled("CRYO_PHYSX_PROFILE", FALSE);
     g_compare = Enabled("CRYO_PHYSX_COMPARE", TRUE);
     g_predict = Enabled("CRYO_PHYSX_PREDICT", TRUE);

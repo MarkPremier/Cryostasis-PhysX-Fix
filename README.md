@@ -96,6 +96,9 @@ ends or the game exits:
 - any creation failures and invalid calls dropped;
 - the physics step the game and its fluid compartment use, and any changes the game makes;
 - how often the game steps physics, and how many PhysX substeps each step runs;
+- every 10 seconds while fluids exist (or the frame rate is low): the frame rate, the worst
+  frame, how long each frame spent in PhysX (`simulate`, `fetchResults`), and the live
+  GPU and CPU fluids, so you can tell whether a slowdown is PhysX;
 - any crash exception addresses.
 
 That's useful for bug reports.
