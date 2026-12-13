@@ -88,7 +88,8 @@ ends or the game exits:
 - the peak live fluids and peak GPU fluids;
 - how many went to the CPU (and how many of those skipped the GPU attempt);
 - any creation failures and invalid calls dropped;
-- the physics step the game uses, and any changes it makes to it;
+- the physics step the game and its fluid compartment use, and any changes the game makes;
+- how often the game steps physics, and how many PhysX substeps each step runs;
 - any crash exception addresses.
 
 That's useful for bug reports.
@@ -100,7 +101,7 @@ That's useful for bug reports.
 | `CRYO_PHYSX_COMPARE` | 1 | Skip setter calls that don't change the value. `0` forwards them. |
 | `CRYO_PHYSX_PREDICT` | 1 | Send fluids straight to the CPU once the GPU is confirmed full. `0` always tries the GPU first. |
 | `CRYO_PHYSX_PROFILE` | 0 | `1` adds per-setter counts, particle counts and creation timings to the log. |
-| `CRYO_PHYSX_STEP` | off | Experimental. A physics rate in Hz (30–240), e.g. `60`. Splits the game's fixed physics step into smaller steps so effects move more smoothly, at a higher physics cost. |
+| `CRYO_PHYSX_STEP` | off | Experimental. A physics rate in Hz (30–240). Splits any longer fixed physics step (scene or fluid compartment) into steps of that size, at a higher physics cost. The Steam version's scene already uses 60 Hz. |
 
 From Steam you can set one with the launch option `cmd /c "set CRYO_PHYSX_PROFILE=1&& %command%"`.
 

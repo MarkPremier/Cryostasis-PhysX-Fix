@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc2) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc3) ----");
 }
 
 static void LogLine(const char *msg)
@@ -171,6 +171,8 @@ typedef void *(__cdecl *PFN_CreateSDK)(unsigned ver, void *alloc, void *out, con
 #define VT_SCENE_SETTIMING        0x100
 #define VT_SCENE_GETTIMING        0x104
 #define VT_COMPARTMENT_GETTIMING  0x01c
+#define VT_SCENE_SIMULATE         0x1e8
+typedef void (__fastcall *PFN_Simulate)(void *, void *, float);
 #define NX_TIMESTEP_FIXED         0
 #define NX_TIMESTEP_INHERIT       2
 typedef void (__fastcall *PFN_GetTiming)(void *, void *, float *, unsigned *, unsigned *, unsigned *);
@@ -187,6 +189,7 @@ static BYTE *g_core;
 static BOOL g_profile, g_compare, g_predict;
 static unsigned g_stepHz;           /* CRYO_PHYSX_STEP; 0 keeps the game's step */
 static PFN_SetTiming g_origSetTiming;
+static PFN_Simulate g_origSimulate;
 static LONG g_timingLogs;
 static SRWLOCK g_lock = SRWLOCK_INIT;
 
@@ -292,6 +295,12 @@ typedef struct SceneState {
     unsigned peak, peakGpu, fallbacks, predicted, retries, failed, unknown, created;
     unsigned samples, peakParticles, peakEmpty, missing;
     LONGLONG worstTicks;
+    /* simulate(): calls, PhysX substeps per call (0, 1, 2, 3+), elapsed times */
+    unsigned simCalls, simSteps[4];
+    float simMin, simMax;
+    double simElapsed;
+    LONGLONG simFirst, simLast;
+    BOOL compartmentLogged;
 } SceneState;
 static SceneState *g_scenes;
 
@@ -316,6 +325,15 @@ static void Summary(const SceneState *s)
         s->scene, s->created, s->peak, s->peakGpu, s->fallbacks, s->predicted,
         s->retries, s->failed, s->unknown, g_props[1].invalid);
     LogLine(msg);
+    if (s->simCalls > 1) {
+        double wall = (double)(s->simLast - s->simFirst) / freq.QuadPart;
+        sprintf_s(msg, sizeof(msg),
+            "  physics: %u simulate calls in %.1f s (%.1f per s), PhysX steps per call 0:%u 1:%u 2:%u 3+:%u, "
+            "elapsed ms avg %.2f min %.2f max %.2f",
+            s->simCalls, wall, wall > 0 ? (s->simCalls - 1) / wall : 0.0, s->simSteps[0], s->simSteps[1],
+            s->simSteps[2], s->simSteps[3], 1000 * s->simElapsed / s->simCalls, 1000 * s->simMin, 1000 * s->simMax);
+        LogLine(msg);
+    }
     if (!g_profile || !s->created) return;
     sprintf_s(msg, sizeof(msg),
         "Creation samples=%u peakReportedParticles=%u peakEmpty=%u missingCounts=%u worstCreateUs=%lld",
@@ -413,6 +431,28 @@ static void __fastcall Hook_SetTiming(void *scene, void *edx, float step, unsign
     g_origSetTiming(scene, edx, newStep, newIter, method);
 }
 
+/* Record how often the game steps physics and how many PhysX substeps each call runs. */
+static void __fastcall Hook_Simulate(void *scene, void *edx, float elapsed)
+{
+    SceneState *s = FindScene(scene);
+    float step;
+    unsigned iter, method, sub = 0;
+    LARGE_INTEGER now;
+    g_origSimulate(scene, edx, elapsed);
+    if (!s) return;
+    ((PFN_GetTiming)*Slot(scene, VT_SCENE_GETTIMING))(scene, NULL, &step, &iter, &method, &sub);
+    QueryPerformanceCounter(&now);
+    if (!s->simCalls++) {
+        s->simFirst = now.QuadPart;
+        s->simMin = s->simMax = elapsed;
+    }
+    s->simLast = now.QuadPart;
+    ++s->simSteps[sub < 3 ? sub : 3];
+    s->simElapsed += elapsed;
+    if (elapsed < s->simMin) s->simMin = elapsed;
+    if (elapsed > s->simMax) s->simMax = elapsed;
+}
+
 static void *TryCPU(SceneState *s, const void *desc)
 {
     unsigned copy[FLUIDDESC_SIZE / 4];
@@ -452,6 +492,18 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
     hardware = (d[FLUIDDESC_FLAGS / 4] & NX_FF_HARDWARE) != 0;
     comp = (void *)d[FLUIDDESC_COMPARTMENT / 4];
     gpu = Snapshot(s);
+    if (hardware && comp && !s->compartmentLogged && Matches(comp, VT_COMPARTMENT_GETTIMING, 0x1516c0, NULL) &&
+        Matches(comp, VT_COMPARTMENT_SETTIMING, 0x151650, NULL)) {
+        float step;
+        unsigned iter, method, sub;
+        s->compartmentLogged = TRUE;
+        ((PFN_GetTiming)*Slot(comp, VT_COMPARTMENT_GETTIMING))(comp, NULL, &step, &iter, &method, &sub);
+        LogTiming("GPU fluid compartment", comp, step, iter, method);
+        if (Rescale(&step, &iter, method)) {
+            ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, step, iter, method);
+            LogTiming("  CRYO_PHYSX_STEP applied to", comp, step, iter, method);
+        }
+    }
     predict = hardware && g_predict && s->confirmed && gpu == GPU_LIMIT && comp == s->fullCompartment;
     if (predict) {
         fluid = TryCPU(s, desc);
@@ -538,6 +590,8 @@ static void *__fastcall Hook_CreateScene(void *sdk, void *edx, const void *desc)
     }
     timing = s && Matches(scene, VT_SCENE_GETTIMING, 0x139e60, NULL) &&
              Patch(scene, VT_SCENE_SETTIMING, 0x139dc0, Hook_SetTiming, (void **)&g_origSetTiming);
+    if (timing && !Patch(scene, VT_SCENE_SIMULATE, 0x13f260, Hook_Simulate, (void **)&g_origSimulate))
+        LogLine("Unknown simulate slot, physics step counts unavailable");
     ReleaseSRWLockExclusive(&g_lock);
     if (timing) {
         float step;

@@ -54,6 +54,26 @@ static void SceneTiming(void *scene)
     set(scene, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
     Timing(scene, VT_SCENE_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
     puts("Passed: scene timing hook and CRYO_PHYSX_STEP rescaling");
+    {
+        /* simulate is hooked and still steps: 1/60 s at a 1/60 s step = 1 substep. */
+        PFN_Simulate sim = (PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE);
+        BOOL (__fastcall *fetch)(void *, void *, unsigned, BOOL, unsigned *) =
+            (BOOL (__fastcall *)(void *, void *, unsigned, BOOL, unsigned *))*Slot(scene, 0x1f0);
+        float step;
+        unsigned iter, method, sub = 99, k;
+        assert((BYTE *)sim != g_core + 0x13f260);
+        for (k = 0; k < 3; ++k) {
+            sim(scene, NULL, 1 / 60.0f);
+            assert(fetch(scene, NULL, 1, TRUE, NULL));
+            ((PFN_GetTiming)*Slot(scene, VT_SCENE_GETTIMING))(scene, NULL, &step, &iter, &method, &sub);
+            assert(sub == 1);
+        }
+        sim(scene, NULL, 0.001f);
+        assert(fetch(scene, NULL, 1, TRUE, NULL));
+        ((PFN_GetTiming)*Slot(scene, VT_SCENE_GETTIMING))(scene, NULL, &step, &iter, &method, &sub);
+        assert(sub == 0);
+        puts("Passed: simulate hook forwards and substeps are readable");
+    }
 }
 
 static void Overflow(void *scene, unsigned *fd)
@@ -68,7 +88,7 @@ static void Overflow(void *scene, unsigned *fd)
     float positions[24][128][3];
     if (!comp) { puts("SKIP: no hardware compartment"); return; }
     /* A distinctive GPU compartment timing, which the CPU overflow must copy. */
-    ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.025f, 2, NX_TIMESTEP_FIXED);
+    ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.01f, 2, NX_TIMESTEP_FIXED);
     fd[FLUIDDESC_FLAGS/4] |= NX_FF_HARDWARE;
     fd[FLUIDDESC_COMPARTMENT/4] = (unsigned)comp;
     for (i = 0; i < ARRAYSIZE(items); ++i) {
@@ -105,8 +125,8 @@ static void Overflow(void *scene, unsigned *fd)
         unsigned it = 0, n = ((unsigned (__fastcall *)(void *, void *, void **, unsigned, unsigned *))
                               *Slot(scene, 0x58))(scene, NULL, comps, 8, &it);
         assert(n >= 2 && n <= 8 && comps[n - 1] != comp);
-        Timing(comp, VT_COMPARTMENT_GETTIMING, 0.025f, 2, NX_TIMESTEP_FIXED);
-        Timing(comps[n - 1], VT_COMPARTMENT_GETTIMING, 0.025f, 2, NX_TIMESTEP_FIXED);
+        Timing(comp, VT_COMPARTMENT_GETTIMING, 0.01f, 2, NX_TIMESTEP_FIXED);
+        Timing(comps[n - 1], VT_COMPARTMENT_GETTIMING, 0.01f, 2, NX_TIMESTEP_FIXED);
         puts("Passed: CPU overflow compartment copies the GPU compartment's timing");
     }
     drop(scene, NULL, items[4]);
