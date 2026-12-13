@@ -48,7 +48,7 @@ every call through to NVIDIA's installed PhysX loader and adds two things:
    PhysX has an undocumented SDK-descriptor setting for the pool size. With 4 GB (the
    large-address-aware flag on `Cryostasis.exe`) the proxy sets both pools to 256 MB,
    measures the pinned pool, and adds one extra GPU compartment (32 GPU fluids) only
-   while the pool has room: at most half full for a new compartment, three quarters for
+   while the pool's peak use leaves room: at most half full for a new compartment, three quarters for
    another fluid in it. Otherwise overflow goes to the CPU. With 2 GB, which includes
    the Steam exe, whose DRM refuses that flag, the pools stay at 128 MB and there are no
    extra compartments. The log's first line shows `multigpu=`, the address space and

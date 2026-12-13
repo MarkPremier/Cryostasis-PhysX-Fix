@@ -197,6 +197,8 @@ static void PoolTable(void)
     puts("Passed: pinned-pool gauge table matches a reference over 400k operations");
 }
 
+static unsigned *g_firstCtx;
+
 static void Smoke(void)
 {
     HMODULE dll = LoadLibraryA(".\\PhysXLoader.dll");
@@ -228,6 +230,7 @@ static void Smoke(void)
             assert(ctx[0x50 / 4] == 256u << 20 && ctx[0x5c / 4] == 256u << 20);
             assert((BYTE *)*Slot(heap, VT_HEAP_ALLOC) != g_core + 0x269ae0);
             assert((BYTE *)*Slot(heap, VT_HEAP_FREE) != g_core + 0x269b50);
+            g_firstCtx = ctx;
             puts("Passed: CRYO_PHYSX_GPUHEAP=256 enlarges both GPU pools, pinned-pool gauge hooked");
         } else {
             puts("SKIP: no GPU pools");
@@ -354,6 +357,28 @@ static void Smoke(void)
         puts("Passed: CRYO_PHYSX_STEP=60 covers the scene, 0 keeps the game's timing");
     }
     release(sdk);
+    {
+        /* The game releases the SDK between the menu and levels. A new SDK must get
+         * the larger pools and the gauge again. */
+        unsigned **mgr = *(unsigned ***)(g_core + RVA_GPU_CONTEXT), *old = mgr ? *mgr : NULL, *ctx;
+        void *fresh;
+        printf("after release: PhysXCore %p, GPU context %p (was %p)\n", GetModuleHandleA("PhysXCore.dll"), old, g_firstCtx);
+        fresh = create(0x02070300, NULL, NULL, sdkDesc, &error);
+        assert(fresh);
+        g_core = (BYTE *)GetModuleHandleA("PhysXCore.dll");
+        mgr = *(unsigned ***)(g_core + RVA_GPU_CONTEXT);
+        ctx = mgr ? *mgr : NULL;
+        printf("recreated SDK %p, GPU context %p, pools %u / %u MB\n", fresh, ctx, ctx ? ctx[0x50 / 4] >> 20 : 0,
+               ctx ? ctx[0x5c / 4] >> 20 : 0);
+        if (ctx) {
+            void *heap = (void *)ctx[0x48 / 4];
+            assert(ctx[0x50 / 4] == 256u << 20 && ctx[0x5c / 4] == 256u << 20);
+            assert((BYTE *)*Slot(heap, VT_HEAP_ALLOC) != g_core + 0x269ae0);
+            puts(ctx != g_firstCtx ? "Passed: a recreated SDK gets 256 MB pools and the gauge again"
+                                   : "Passed: SDK kept alive, pools still 256 MB");
+        }
+        release(fresh);
+    }
     puts("Real PhysX SDK test passed");
 }
 

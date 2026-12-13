@@ -125,7 +125,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc11) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0-rc12) ----");
 }
 
 static void LogLine(const char *msg)
@@ -616,12 +616,15 @@ static BOOL HookPinnedPool(void)
     return TRUE;
 }
 
-/* Is the pinned pool at most percent full? Without a working gauge: no. */
+/* Has the pinned pool's peak stayed at most percent full? Mirrored data is
+ * allocated and freed within each frame (in the Chronos fight 16 MB stayed in use
+ * between frames, peaking at 30 MB with 16 GPU fluids), so the peak is what runs
+ * out. Without a working gauge: no. */
 static BOOL PoolRoom(unsigned percent)
 {
     BOOL room;
     AcquireSRWLockShared(&g_poolLock);
-    room = g_poolGauge && g_poolSize && g_poolUsed / 100 * 100 <= g_poolSize / 100 * percent;
+    room = g_poolGauge && g_poolSize && g_poolPeak / 100 * 100 <= g_poolSize / 100 * percent;
     ReleaseSRWLockShared(&g_poolLock);
     return room;
 }
@@ -1036,9 +1039,11 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     unsigned copy[16];
     const void *use = desc;
     EnsureInit();
-    /* Pool size only counts at the first creation: later calls return the same SDK. */
+    /* PhysX reserves the pools whenever it starts the SDK. The game releases and
+     * recreates it between the menu and levels; while one is alive, a create call
+     * returns it and ignores the descriptor. So every call gets the larger size. */
     g_gpuHeapMb = 0;
-    if (desc && ver == 0x02070300 && !g_pinnedHeap && GpuHeapMb() && CoreFileSupported()) {
+    if (desc && ver == 0x02070300 && GpuHeapMb() && CoreFileSupported()) {
         BOOL read = TRUE;
         __try { memcpy(copy, desc, sizeof(copy)); }
         __except (EXCEPTION_EXECUTE_HANDLER) { read = FALSE; }
