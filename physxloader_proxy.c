@@ -23,8 +23,14 @@
  * Build: build.cmd (MSVC, x86).
  */
 #include <windows.h>
+#include <intrin.h>
+#include <mmsystem.h>
+#pragma comment(lib, "winmm.lib")
 #include <string.h>
 #include <float.h>
+#include <limits.h>
+#include <wincrypt.h>
+#pragma comment(lib, "advapi32.lib")
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -125,7 +131,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.0) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.1-rc6) ----");
 }
 
 static void LogLine(const char *msg)
@@ -324,6 +330,67 @@ static BOOL HookProperties(void *fluid)
     return ok;
 }
 
+/* A slot refers to one burst generation in this scene's history. Reuse
+ * transfers the existing game ID. PhysX objects always retain one owner. */
+#define SPARK_SLOTS 3
+#define EMPTY_SAMPLES 3
+#define RENDER_HOLD 60
+#define MAX_RENDER_FLUIDS 256
+typedef struct {
+    unsigned count, frame;
+    float seconds;
+    unsigned record[MAX_RENDER_FLUIDS][0x6c / 4];
+    BYTE listed[MAX_RENDER_FLUIDS];
+} SparkFrame;
+
+typedef struct {
+    void *fluid;
+    unsigned *counter;  /* identity only, never read across samples */
+    unsigned number, colour, birth, peak, zeros, firstEmpty, drained, listIndex;
+    BOOL lost, refilled;
+    unsigned owner, gameId, row, clearFrames;
+    BOOL ownerSeen, seenDraw, changed, relisted, passed, recycled;
+} SparkTrace;
+
+typedef struct {
+    SparkTrace trace[MAX_TRACKED];
+    unsigned used, skipped, slots[2][SPARK_SLOTS]; /* one-based trace indices */
+    unsigned fresh[2], reuse[2], overflow[2], unknown, queued, ownerPresent, ownerUnknown;
+    unsigned sampledCall, samples;
+    BOOL stepped, disabled;
+    unsigned renderFrames, invalidFrames, blocked, pending, neverDrawn;
+    unsigned lastFrame;
+    float lastSeconds;
+    SparkFrame *view;
+    BOOL suspended;
+    DWORD thread;
+} SparkStudy;
+
+/* Read by Measure-Pacing.ps1. Keep writes bounded and off the filesystem.
+ * One row per successful ALL_FINISHED, including calls with zero scene steps.
+ * Sequence numbers at both ends let the reader reject overwritten rows. */
+#define COST_ROWS 64
+typedef struct {
+    unsigned seq, call, frame, intervalUs, sceneSteps, cpuSteps;
+    unsigned simulateUs, gapUs, fetchUs, polls, fetchKCycles;
+    unsigned particles[2], active, bursts, fluids, gpuParticles;
+    unsigned observeUs, flags, end;
+} CostRow;
+typedef struct {
+    unsigned sceneKey;
+    volatile LONG published;
+    CostRow rows[COST_ROWS];
+} CostBuffer;
+typedef struct {
+    LONGLONG returned, fetchTicks;
+    ULONG64 cycles;
+    CostRow row;
+    BOOL enabled, pending;
+} CostSample;
+enum { COST_UNKNOWN_SPARKS=1, COST_UNKNOWN_GPU=2, COST_UNKNOWN_CPU_STEPS=4,
+       COST_UNKNOWN_CYCLES=8, COST_ZERO_STEP=16, COST_MIXED_CPU=32 };
+C_ASSERT(sizeof(CostRow) == 80);
+
 /* PhysX serializes scene modifications in this game. The registry lock only
  * covers registration and lookup, never calls back into the physics engine. */
 typedef struct SceneState {
@@ -341,12 +408,108 @@ typedef struct SceneState {
     float simMin, simMax;
     double simElapsed;
     LONGLONG simFirst, simLast;
-    BOOL compartmentLogged;
+    BOOL compartmentLogged, canPace;
+    HANDLE frameTimer;
+    LONGLONG winPace;
+    unsigned winWaits;
+    /* Number of completed fetch calls by duration and first CPU fallback.
+     * Only counters in the hot path. Report at scene teardown. */
+    unsigned fetchCalls[2], fetchSlow[2], fetchVerySlow[2];
+    LONGLONG fetchPeak[2];
     /* 10 s timeline: frames, worst frame, time inside simulate and fetchResults */
     LONGLONG winStart, winFrameMax, winSim, winFetch, winFetchMax;
     unsigned winCalls, winSteps;
+    unsigned cpuSparks[2], sparkRetries;
+    unsigned capHz;  /* Fixed for the lifetime of frameTimer, even across SDK requests. */
+    CostBuffer costs;
+    CostSample cost;
+    SparkStudy sparks;
 } SceneState;
+C_ASSERT(FIELD_OFFSET(SceneState, costs) == 0x538);
 static SceneState *g_scenes;
+
+/* Frame pacing is on by default: a 1 ms Windows timer and a simulate-call cap.
+ * Without the finer timer the engine's frame sleep rounds up to whole 15.6 ms
+ * ticks, so Chronos frames needing 16-22 ms drop to 32 fps (47-52 fps with it).
+ * CRYO_PHYSX_TIMER=0 turns it off; 30-240 sets the cap in Hz (default 60). */
+static unsigned g_capHz = 60;
+
+static unsigned TimerSetting(void)
+{
+    char value[8];
+    DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_TIMER", value, sizeof(value));
+    unsigned hz;
+    if (!n || n >= sizeof(value)) return 60;
+    if (n == 1 && *value == '0') return 0;
+    hz = (unsigned)atoi(value);
+    return hz >= 30 && hz <= 240 ? hz : 60;
+}
+
+/* One balanced request per fluid scene, even for overlapping scenes.
+ * Never call multimedia APIs under the loader lock in DllMain. */
+static void StartSceneTimer(SceneState *s)
+{
+    HANDLE timer;
+    char msg[96];
+    const unsigned cap = g_capHz;
+    if (!s->canPace || s->frameTimer || !cap) return;
+    timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                  TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (!timer || timeBeginPeriod(1) != TIMERR_NOERROR) {
+        if (timer) CloseHandle(timer);
+        LogLine("Frame pacing unavailable, keeping original timing");
+        return;
+    }
+    s->capHz = cap;
+    s->frameTimer = timer;
+    sprintf_s(msg, sizeof(msg), "Frame pacing: 1 ms timer requested, %u Hz simulation call cap active", cap);
+    LogLine(msg);
+}
+
+static void StopSceneTimer(SceneState *s)
+{
+    if (!s->frameTimer) return;
+    CloseHandle(s->frameTimer);
+    s->frameTimer = NULL;
+    s->capHz = 0;
+    LogLine(timeEndPeriod(1) == TIMERR_NOERROR ? "Frame pacing: 1 ms timer released" :
+                                               "Frame pacing: timer release failed");
+}
+
+/* Chronos calls simulate once per gameplay frame. Wait only for the unused
+ * part of the interval since the previous actual call. A late frame never
+ * earns extra calls. Keep the engine's elapsed value and substeps intact. */
+static LONGLONG PacingDelay(LONGLONG last, LONGLONG now, LONGLONG hz, unsigned cap)
+{
+    LONGLONG ticks;
+    if (!cap) return 0;
+    ticks = (hz + cap - 1) / cap;
+    if (!last || now < last || now - last >= ticks) return 0;
+    return ticks - (now - last);
+}
+
+static void PaceScene(SceneState *s, LARGE_INTEGER *now)
+{
+    LONGLONG start = now->QuadPart, hz = g_qpf.QuadPart;
+    LONGLONG ticks = PacingDelay(s->simLast, start, hz, s->capHz);
+    unsigned attempts = 0;
+    if (!ticks) return;
+    do {
+        LARGE_INTEGER due;
+        due.QuadPart = -((ticks * 10000000 + hz - 1) / hz);
+        if (++attempts > 3 || !SetWaitableTimer(s->frameTimer, &due, 0, NULL, NULL, FALSE) ||
+            WaitForSingleObject(s->frameTimer, 50) != WAIT_OBJECT_0) {
+            LogLine("Frame pacing wait failed, disabling for this scene");
+            StopSceneTimer(s);
+            QueryPerformanceCounter(now);
+            return;
+        }
+        QueryPerformanceCounter(now);
+        ticks = PacingDelay(s->simLast, now->QuadPart, hz, s->capHz);
+    } while (ticks);
+    s->winPace += now->QuadPart - start;
+    ++s->winWaits;
+}
 
 static SceneState *FindScene(void *scene)
 {
@@ -355,6 +518,45 @@ static SceneState *FindScene(void *scene)
     for (s = g_scenes; s && s->scene != scene; s = s->next) {}
     ReleaseSRWLockShared(&g_lock);
     return s;
+}
+
+static void SparkSummary(const SparkStudy *study)
+{
+    char msg[320];
+    unsigned i, drained = 0, refilled = 0, lost = 0, unseen = 0;
+    unsigned owners = 0, drawn = 0, changed = 0, relisted = 0, held = 0, redrawn = 0;
+    if (!study->used && !study->skipped) return;
+    for (i = 0; i < study->used; ++i) {
+        const SparkTrace *t = &study->trace[i];
+        drained += !!t->drained;
+        refilled += !!t->refilled;
+        lost += !!t->lost;
+        unseen += !t->peak;
+        owners += !!t->ownerSeen;
+        drawn += !!t->seenDraw;
+        changed += !!t->changed;
+        relisted += !!t->relisted;
+        held += t->clearFrames >= RENDER_HOLD;
+        redrawn += t->recycled && t->seenDraw;
+    }
+    sprintf_s(msg, sizeof(msg), "  Spark diagnostics: tracked=%u skipped=%u samples=%u drained=%u "
+              "neverPopulated=%u refilled=%u lost=%u queuedChecks=%u unknownChecks=%u "
+              "candidateObjectPresent=%u candidateObjectUnknown=%u",
+              study->used, study->skipped, study->samples, drained, unseen, refilled, lost,
+              study->queued, study->unknown, study->ownerPresent, study->ownerUnknown);
+    LogLine(msg);
+    sprintf_s(msg, sizeof(msg), "  Spark render study: frames=%u unreadable=%u ownersSeen=%u drawn=%u held=%u "
+              "identityChanged=%u relisted=%u redrawn=%u blockedChecks=%u notDrawnChecks=%u "
+              "holdChecks=%u actualReuse=%u suspended=%d",
+              study->renderFrames, study->invalidFrames, owners, drawn, held, changed, relisted,
+              redrawn, study->blocked, study->neverDrawn, study->pending,
+              study->reuse[0] + study->reuse[1], study->suspended);
+    LogLine(msg);
+    for (i = 0; i < 2; ++i) {
+        sprintf_s(msg, sizeof(msg), "  Spark pool %s: slots=%u fresh=%u overflow=%u actualReuse=%u",
+                  i ? "negative" : "positive", SPARK_SLOTS, study->fresh[i], study->overflow[i], study->reuse[i]);
+        LogLine(msg);
+    }
 }
 
 static void Summary(const SceneState *s)
@@ -369,6 +571,17 @@ static void Summary(const SceneState *s)
         s->scene, s->created, s->peak, s->peakGpu, s->extras, s->extraFluids, s->fallbacks, s->predicted,
         s->retries, s->failed, s->unknown, g_props[1].invalid);
     LogLine(msg);
+    if (s->cpuSparks[0] || s->cpuSparks[1] || s->sparkRetries) {
+        sprintf_s(msg, sizeof(msg), "  Chronos CPU sparks: positive=%u negative=%u normalRouteRetries=%u",
+                  s->cpuSparks[0], s->cpuSparks[1], s->sparkRetries);
+        LogLine(msg);
+    }
+    SparkSummary(&s->sparks);
+    if (s->costs.published) {
+        sprintf_s(msg, sizeof(msg), "  Spark timing: sceneKey=%u completed=%ld (per-call data in external profiler)",
+                  s->costs.sceneKey, s->costs.published);
+        LogLine(msg);
+    }
     if (s->simCalls > 1) {
         double wall = (double)(s->simLast - s->simFirst) / freq.QuadPart;
         sprintf_s(msg, sizeof(msg),
@@ -376,6 +589,14 @@ static void Summary(const SceneState *s)
             "elapsed ms avg %.2f min %.2f max %.2f",
             s->simCalls, wall, wall > 0 ? (s->simCalls - 1) / wall : 0.0, s->simSteps[0], s->simSteps[1],
             s->simSteps[2], s->simSteps[3], 1000 * s->simElapsed / s->simCalls, 1000 * s->simMin, 1000 * s->simMax);
+        LogLine(msg);
+    }
+    for (i = 0; i < 2; ++i) {
+        if (!s->fetchCalls[i]) continue;
+        sprintf_s(msg, sizeof(msg),
+            "  fetchResults %s first CPU fallback: calls=%u >=8ms=%u >=25ms=%u peak=%.3f ms",
+            i ? "after" : "before", s->fetchCalls[i], s->fetchSlow[i], s->fetchVerySlow[i],
+            1000.0 * s->fetchPeak[i] / freq.QuadPart);
         LogLine(msg);
     }
     if (!g_profile || !s->created) return;
@@ -407,7 +628,9 @@ static void ForgetScene(void *scene)
     if (s) *link = s->next;
     ReleaseSRWLockExclusive(&g_lock);
     if (s) {
+        StopSceneTimer(s);
         Summary(s);
+        if (s->sparks.view) HeapFree(GetProcessHeap(), 0, s->sparks.view);
         HeapFree(GetProcessHeap(), 0, s);
     }
 }
@@ -654,15 +877,24 @@ static void Timeline(SceneState *s, LONGLONG now)
     if (live || s->winCalls < secs * 55) {
         sprintf_s(msg, sizeof(msg),
             "  timeline: %.1f fps (worst frame %.0f ms), %.2f PhysX steps/frame, per frame: simulate %.2f ms, "
-            "fetchResults %.2f ms (worst %.0f ms), fluids GPU %u CPU %u, memory %u MB used, largest free %u MB%s",
+            "fetchResults %.2f ms (worst %.0f ms), fluids GPU %u CPU %u, memory %u MB used, largest free %u MB%s, "
+            "cap wait %.3f ms/frame (%u of %u calls)",
             s->winCalls / secs, s->winFrameMax * ms, s->winCalls ? (double)s->winSteps / s->winCalls : 0.0,
             s->winCalls ? s->winSim * ms / s->winCalls : 0.0, s->winCalls ? s->winFetch * ms / s->winCalls : 0.0,
-            s->winFetchMax * ms, gpu, live - gpu, usedMb, freeMb, pool);
+            s->winFetchMax * ms, gpu, live - gpu, usedMb, freeMb, pool,
+            s->winCalls ? s->winPace * ms / s->winCalls : 0.0, s->winWaits, s->winCalls);
         LogLine(msg);
     }
     s->winStart = now;
     s->winCalls = s->winSteps = 0;
+    s->winPace = s->winWaits = 0;
     s->winFrameMax = s->winSim = s->winFetch = s->winFetchMax = 0;
+}
+
+static unsigned Micros(LONGLONG ticks)
+{
+    double us = ticks * (1000000.0 / g_qpf.QuadPart);
+    return us <= 0 ? 0 : us >= UINT_MAX ? UINT_MAX : (unsigned)(us + 0.5);
 }
 
 /* Record how often the game steps physics and how many PhysX substeps each call runs. */
@@ -671,19 +903,33 @@ static void __fastcall Hook_Simulate(void *scene, void *edx, float elapsed)
     SceneState *s = FindScene(scene);
     float step;
     unsigned iter, method, sub = 0;
-    LARGE_INTEGER now, done;
+    LARGE_INTEGER now, done, dispatch;
+    BOOL trace = s && s->cost.enabled && s->sparks.used;
     QueryPerformanceCounter(&now);
     if (s) {
+        if (s->frameTimer) PaceScene(s, &now);
         if (s->simCalls && now.QuadPart - s->simLast > s->winFrameMax) s->winFrameMax = now.QuadPart - s->simLast;
         if (!s->winStart) s->winStart = now.QuadPart;
         else Timeline(s, now.QuadPart);   /* before simulate: the scene is idle */
     }
+    if (trace) QueryPerformanceCounter(&dispatch); /* exclude pacing and timeline logging */
     g_origSimulate(scene, edx, elapsed);
     if (!s) return;
     QueryPerformanceCounter(&done);
     s->winSim += done.QuadPart - now.QuadPart;
     ++s->winCalls;
     ((PFN_GetTiming)*Slot(scene, VT_SCENE_GETTIMING))(scene, NULL, &step, &iter, &method, &sub);
+    s->sparks.stepped = sub != 0;
+    if (trace) {
+        CostSample *p = &s->cost;
+        memset(&p->row, 0, sizeof(p->row));
+        p->row.sceneSteps = sub;
+        p->row.simulateUs = Micros(done.QuadPart - dispatch.QuadPart);
+        if (s->simCalls) p->row.intervalUs = Micros(now.QuadPart - s->simLast);
+        p->returned = done.QuadPart;
+        p->cycles = p->fetchTicks = 0;
+        p->pending = TRUE;
+    }
     s->winSteps += sub;
     if (!s->simCalls++) {
         s->simFirst = now.QuadPart;
@@ -710,17 +956,177 @@ static void __fastcall Hook_CompSetTiming(void *comp, void *edx, float step, uns
     g_origCompSetTiming(comp, edx, newStep, newIter, method);
 }
 
+static void RecordFetch(SceneState *s, LONGLONG ticks)
+{
+    unsigned i = s->fallbacks != 0;
+    ++s->fetchCalls[i];
+    if (ticks * 1000 >= g_qpf.QuadPart * 8) ++s->fetchSlow[i];
+    if (ticks * 1000 >= g_qpf.QuadPart * 25) ++s->fetchVerySlow[i];
+    s->fetchPeak[i] = max(s->fetchPeak[i], ticks);
+    s->winFetch += ticks;
+    s->winFetchMax = max(s->winFetchMax, ticks);
+}
+
+static void ObserveSpark(SparkTrace *t, unsigned count, unsigned call)
+{
+    char msg[192];
+    if (count) {
+        if (t->drained && !t->refilled) {
+            t->refilled = TRUE;
+            sprintf_s(msg, sizeof(msg), "Spark #%u REFILLED at call=%u count=%u (discard reuse estimate)",
+                      t->number, call, count);
+            LogLine(msg);
+        }
+        t->peak = max(t->peak, count);
+        t->zeros = 0;
+    } else if (t->peak && !t->drained) {
+        if (!t->zeros) t->firstEmpty = call;
+        if (++t->zeros == EMPTY_SAMPLES) {
+            t->drained = call;
+            sprintf_s(msg, sizeof(msg), "Spark #%u %s drained: peak=%u birthCall=%u firstEmptyCall=%u confirmedCall=%u",
+                      t->number, t->colour ? "negative" : "positive", t->peak, t->birth, t->firstEmpty, call);
+            LogLine(msg);
+        }
+    }
+}
+
+/* Only inspect live objects after a successful ALL_FINISHED fetch. A fluid
+ * can disappear between calls, so never invoke methods on cached pointers. */
+static void SampleRenderLists(SparkStudy *study);
+
+static BOOL IsGpuFluid(void *fluid);
+static BOOL ReadGame(UINT_PTR address, void *out, SIZE_T size);
+
+/* Never query cached fluid handles. Counts refer to the completed step,
+ * so the previous row matters too when a burst drains. */
+static void SampleLoad(SceneState *s, CostRow *row, void **list, unsigned n)
+{
+    unsigned i, iter, method;
+    float step;
+    row->fluids = n;
+    if (s->fallbacks || s->sparkRetries) row->flags |= COST_MIXED_CPU;
+    row->cpuSteps = UINT_MAX;
+    if (s->cpu && Matches(s->cpu, VT_COMPARTMENT_GETTIMING, 0x1516c0, NULL))
+        ((PFN_GetTiming)*Slot(s->cpu, VT_COMPARTMENT_GETTIMING))(s->cpu, NULL, &step, &iter, &method, &row->cpuSteps);
+    if (row->cpuSteps == UINT_MAX) row->flags |= COST_UNKNOWN_CPU_STEPS;
+    if (n > MAX_RENDER_FLUIDS || (n && !list)) {
+        row->flags |= COST_UNKNOWN_GPU;
+        return;
+    }
+    for (i = 0; i < n; ++i) {
+        ParticleData data = {0};
+        unsigned count;
+        if (!IsGpuFluid(list[i])) continue;
+        if (Matches(list[i], VT_FLUID_WRITEDATA, 0xfacb0, NULL))
+            ((GetWriteData)*Slot(list[i], VT_FLUID_WRITEDATA))(list[i], NULL, &data);
+        if (!ReadGame((UINT_PTR)data.count, &count, sizeof(count)) || count > UINT_MAX - row->gpuParticles)
+            row->flags |= COST_UNKNOWN_GPU;
+        else row->gpuParticles += count;
+    }
+}
+
+static void SampleSparks(SceneState *s, CostRow *row)
+{
+    SparkStudy *study = &s->sparks;
+    unsigned i, n;
+    void **list;
+    BOOL observe = study->stepped && study->sampledCall != s->simCalls;
+    if (!study->used || (!observe && !row)) return;
+    if (observe) {
+        study->sampledCall = s->simCalls;
+        ++study->samples;
+    }
+    n = ((GetCount)*Slot(s->scene, VT_SCENE_COUNT))(s->scene, NULL);
+    list = ((GetFluids)*Slot(s->scene, VT_SCENE_FLUIDS))(s->scene, NULL);
+    if (row) {
+        SampleLoad(s, row, list, n);
+        if (study->skipped) row->flags |= COST_UNKNOWN_SPARKS;
+        if (!observe) row->flags |= COST_ZERO_STEP;
+    }
+    for (i = 0; i < study->used; ++i) {
+        SparkTrace *t = &study->trace[i];
+        ParticleData data = {0};
+        unsigned j = t->listIndex;
+        if (t->passed) continue;
+        if (t->lost) {
+            if (row) row->flags |= COST_UNKNOWN_SPARKS;
+            continue;
+        }
+        if (list && (j >= n || list[j] != t->fluid)) {
+            for (j = 0; j < n && list[j] != t->fluid; ++j) {}
+            if (observe) t->listIndex = j;
+        }
+        if (list && j < n && *(BYTE **)list[j] == g_core + 0x2afe0c &&
+            Matches(list[j], VT_FLUID_WRITEDATA, 0xfacb0, NULL))
+            ((GetWriteData)*Slot(list[j], VT_FLUID_WRITEDATA))(list[j], NULL, &data);
+        if (!data.count || (t->counter && t->counter != data.count)) {
+            if (row) row->flags |= COST_UNKNOWN_SPARKS;
+            if (observe) t->lost = TRUE;
+            continue;
+        }
+        if (row) {
+            unsigned count;
+            if (!ReadGame((UINT_PTR)data.count, &count, sizeof(count)) || count > 1000)
+                row->flags |= COST_UNKNOWN_SPARKS;
+            else {
+                row->particles[t->colour] += count;
+                if (count) ++row->active;
+            }
+        }
+        if (observe) {
+            t->counter = data.count;
+            ObserveSpark(t, *data.count, s->simCalls);
+        }
+    }
+    if (observe && study->view) SampleRenderLists(study);
+}
+
+static void PublishCost(SceneState *s, LONGLONG fetched)
+{
+    CostSample *p = &s->cost;
+    CostBuffer *buf = &s->costs;
+    unsigned seq = (unsigned)buf->published + 1;
+    CostRow *dest = &buf->rows[(seq-1) % COST_ROWS];
+    LARGE_INTEGER sampled;
+    if (!p->pending) return;
+    p->pending = FALSE;
+    p->row.call = s->simCalls;
+    p->row.frame = s->sparks.lastFrame;
+    p->row.bursts = s->cpuSparks[0] + s->cpuSparks[1];
+    p->row.fetchUs = Micros(p->fetchTicks);
+    p->row.fetchKCycles = (unsigned)(p->cycles / 1000);
+    QueryPerformanceCounter(&sampled);
+    p->row.observeUs = Micros(sampled.QuadPart - fetched);
+    if (!buf->published) buf->sceneKey = (unsigned)s->simFirst;
+    p->row.end = seq;
+    InterlockedExchange((volatile LONG *)&dest->seq, 0);
+    *dest = p->row;
+    InterlockedExchange((volatile LONG *)&dest->seq, seq);
+    InterlockedExchange(&buf->published, seq);
+}
+
 static BOOL __fastcall Hook_FetchResults(void *scene, void *edx, unsigned status, BOOL block, unsigned *error)
 {
     SceneState *s = FindScene(scene);
     LARGE_INTEGER a, b;
+    CostSample *p = s && s->cost.pending ? &s->cost : NULL;
+    ULONG64 before, after;
+    BOOL cycles = p && QueryThreadCycleTime(GetCurrentThread(), &before);
     BOOL r;
     QueryPerformanceCounter(&a);
     r = g_origFetchResults(scene, edx, status, block, error);
     QueryPerformanceCounter(&b);
-    if (s) {
-        s->winFetch += b.QuadPart - a.QuadPart;
-        if (b.QuadPart - a.QuadPart > s->winFetchMax) s->winFetchMax = b.QuadPart - a.QuadPart;
+    if (p) {
+        if (cycles && QueryThreadCycleTime(GetCurrentThread(), &after) && after >= before)
+            p->cycles += after - before;
+        else p->row.flags |= COST_UNKNOWN_CYCLES;
+        if (!p->row.polls++) p->row.gapUs = Micros(a.QuadPart - p->returned);
+        p->fetchTicks += b.QuadPart - a.QuadPart;
+    }
+    if (s) RecordFetch(s, b.QuadPart - a.QuadPart);
+    if (s && r && status == 1 && (!error || !*error)) {
+        SampleSparks(s, p ? &p->row : NULL);
+        if (p) PublishCost(s, b.QuadPart);
     }
     return r;
 }
@@ -883,7 +1289,482 @@ static void *TryCPU(SceneState *s, const void *desc)
     return g_origCreateFluid(s->scene, NULL, copy);
 }
 
-static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *desc)
+/* The engine uses spark types 2 and 5 elsewhere too. Only the two marked
+ * presets signal a CPU request, and only during their Phys_CreateFluid call.
+ * These are read-only checks of the local game's script variables. */
+static BOOL SparkLayoutSupported(void)
+{
+    const BYTE *exe = (const BYTE *)GetModuleHandleW(NULL);
+    const IMAGE_NT_HEADERS *nt;
+    if ((UINT_PTR)exe != 0x400000) return FALSE;
+    nt = (const IMAGE_NT_HEADERS *)(exe + ((const IMAGE_DOS_HEADER *)exe)->e_lfanew);
+    return nt->FileHeader.TimeDateStamp == 0x49f72584 && nt->OptionalHeader.SizeOfImage == 0x8476000 &&
+           !memcmp(exe + 0x1bbb63, "\x89\x35\xa8\xd1\x77\x08", 6) &&  /* stack[36] */
+           !memcmp(exe + 0x1bdd64, "\x8b\x0d\x5c\xd2\x77\x08\xd9\x04\x8d\x98\x19\x7e\x08", 13) &&
+           !memcmp(exe + 0x187545, "\x8b\x92\xa0\x01\x00\x00\x8d\x44\x24\x20\x50\xff\xd2", 13);
+}
+
+static unsigned SparkRequest(const volatile float *values, unsigned stack, unsigned param)
+{
+    if (!stack || stack > 4096 - 36 || !param || param >= 4096) return 0;
+    if (values[stack+26] == 971 && values[stack+27] == 1971 && values[param] == 2) return 1;
+    if (values[stack+26] == 972 && values[stack+27] == 1972 && values[param] == 5) return 2;
+    return 0;
+}
+
+static BOOL g_sparkLayout;
+static BOOL g_recycle;
+static BOOL Enabled(const char *name, BOOL def);
+
+static unsigned TaggedRequest(void)
+{
+    if (!g_sparkLayout) return 0;
+    return SparkRequest((const volatile float *)0x087e1998,
+                        *(const volatile unsigned *)0x0877d1a8,
+                        *(const volatile unsigned *)0x0877d25c);
+}
+
+/* In this executable Phys_AddParticle writes owner.id at +0x64. The script
+ * index is a different variable. Also check the renderer's two index lists. */
+static BOOL ReadGame(UINT_PTR address, void *out, SIZE_T size)
+{
+    SIZE_T got;
+    return address >= 0x10000 && address <= UINT_MAX - size &&
+           ReadProcessMemory(GetCurrentProcess(), (const void *)address, out, size, &got) && got == size;
+}
+
+static int SparkObjectState(UINT_PTR address, unsigned id)
+{
+    unsigned table[3], low = 0, high;
+    if (!id || id > INT_MAX || !ReadGame(address, table, sizeof(table)) ||
+        !table[2] || table[2] > 1000000 || table[0] > UINT_MAX - 4 * table[2]) return -1;
+    high = table[2];
+    while (low < high) {
+        unsigned mid = low + (high - low) / 2, key;
+        if (!ReadGame(table[0] + 4 * mid, &key, sizeof(key))) return -1;
+        if (key == id) return 1;
+        if (key < id) low = mid + 1;
+        else high = mid;
+    }
+    return 0;
+}
+
+typedef struct { unsigned id, queued, cached, object; int present; BOOL listed; } SparkCheck;
+
+static BOOL InspectSparkTable(const SparkTrace *t, SparkCheck *check, unsigned manager, UINT_PTR objects)
+{
+    unsigned table[3], i;
+    if (manager > UINT_MAX - 0x70 || !ReadGame(manager + 0x64, table, sizeof(table)) ||
+        table[2] > 512 || table[0] > UINT_MAX - 0x6c * table[2]) return FALSE;
+    for (i = 0; i < table[2]; ++i) {
+        unsigned record[0x6c/4];
+        if (!ReadGame(table[0] + 0x6c * i, record, sizeof(record))) return FALSE;
+        if (record[0x54/4] != (unsigned)t->fluid) continue;
+        if (record[0x3c/4] != (unsigned)t->counter || record[0x2c/4] != (t->colour ? 5u : 2u) ||
+            !record[0x58/4] || record[0x68/4]) return FALSE;
+        check->id = record[0x58/4];
+        check->queued = record[0x48/4];
+        check->cached = record[0x38/4];
+        check->object = record[0x64/4];
+        check->present = SparkObjectState(objects, check->object);
+        check->listed = FALSE;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* The two spark passes rebuild arrays of indices into the 0x6c-byte fluid
+ * table, skip empty records, and copy particle data into vertex buffers.
+ * Check those paths and the frame timer independently of CPU routing. */
+static BOOL SparkRenderLayout(void)
+{
+    const BYTE *exe = (const BYTE *)GetModuleHandleW(NULL);
+    if (!g_sparkLayout || (UINT_PTR)exe != 0x400000 ||
+        memcmp(exe + 0x1bdda1, "\xb9\x78\x8d\x7b\x08", 5) ||
+        memcmp(exe + 0x1760b7, "\x8b\x56\x04\x8b\x42\x6c", 6) ||
+        memcmp(exe + 0x181e80, "\x8b\x6b\x64\x03\xef", 5) ||
+        memcmp(exe + 0x16e585, "\x8d\x71\x48\x33\xdb", 5) ||
+        memcmp(exe + 0x1822d7, "\x6b\xc9\x6c\x8b\x4c\x19\x58", 7) ||
+        memcmp(exe + 0x1be1d0, "\x89\x46\x64", 3) ||
+        memcmp(exe + 0x10aa72, "\x81\xc1\x50\x04\xb5\x02", 6) ||
+        memcmp(exe + 0x1bc236, "\x68\x30\x5c\x69\x00\x89\x15\x8c\xd1\x77\x08", 11) ||
+        memcmp(exe + 0x1be1bf, "\xa1\x8c\xd1\x77\x08", 5) ||
+        memcmp(exe + 0x2730c0, "\x6a\x02\xb9\xb4\xcb\x6d\x00", 7) ||
+        memcmp(exe + 0x2730e0, "\x6a\x05\xb9\xa4\xd5\x6d\x00", 7) ||
+        memcmp(exe + 0x7f434, "\xb9\xb4\xcb\x6d\x00\xe8\x27\xca\xf8\xff", 10) ||
+        memcmp(exe + 0x7f884, "\xb9\xa4\xd5\x6d\x00\xe8\xd7\xc5\xf8\xff", 10) ||
+        memcmp(exe + 0x90a27, "\x33\xdb\x8b\xe9\x89\x5d\x08", 7) ||
+        memcmp(exe + 0x90a64, "\x6b\xf6\x6c\x8b\x54\x31\x2c", 7) ||
+        memcmp(exe + 0x90a72, "\xe8\x94\x40\xf7\xff\x85\xc0\x74", 8) ||
+        memcmp(exe + 0x9081f, "\x8b\x34\x91\x6b\xf6\x6c\x03\x30", 8) ||
+        memcmp(exe + 0x90880, "\x57\x56\x53\xe8\xe8\xe1\x17\x00", 8) ||
+        memcmp(exe + 0x12775e, "\xd9\x1d\x68\xc5\x77\x08", 6)) return FALSE;
+    return TRUE;
+}
+
+static unsigned ScriptOwner(void)
+{
+    unsigned slot;
+    float owner;
+    if (!ReadGame(0x0877d18c, &slot, sizeof(slot)) || !slot || slot >= 4096 ||
+        !ReadGame(0x087e1998 + slot * 4, &owner, sizeof(owner)) ||
+        !(owner > 0 && owner < 16777216) || (float)(unsigned)owner != owner) return 0;
+    return (unsigned)owner;
+}
+
+static BOOL ReadDrawList(SparkFrame *v, UINT_PTR address, unsigned type)
+{
+    unsigned header[5], after[5], index[MAX_RENDER_FLUIDS], j;
+    if (v->count > MAX_RENDER_FLUIDS || !ReadGame(address, header, sizeof(header)) || header[4] != type ||
+        header[2] > v->count || (header[2] && !ReadGame(header[0], index, header[2]*4)) ||
+        !ReadGame(address, after, sizeof(after)) || memcmp(header, after, sizeof(header))) return FALSE;
+    for (j = 0; j < header[2]; ++j) {
+        unsigned row = index[j];
+        if (row >= v->count || v->listed[row] || v->record[row][0x2c/4] != type) return FALSE;
+        v->listed[row] = TRUE;
+    }
+    return TRUE;
+}
+
+/* One bounded snapshot per completed simulation, shared across all bursts.
+ * Discard samples during table changes or a frame/renderer transition. */
+static BOOL ReadSparkFrame(SparkFrame *v)
+{
+    unsigned manager, table[3], after[3], frame, end;
+    float seconds;
+    if (!g_sparkLayout || !ReadGame(0x0877c524, &v->frame, 4) ||
+        !ReadGame(0x0877c568, &v->seconds, 4) || !_finite(v->seconds) || v->seconds <= 0 ||
+        !ReadGame(0x087b8d7c, &manager, 4) || manager > UINT_MAX - 0x70 ||
+        !ReadGame(manager + 0x64, table, sizeof(table)) || !table[2] || table[2] > MAX_RENDER_FLUIDS ||
+        !ReadGame(table[0], v->record, table[2] * sizeof(v->record[0]))) return FALSE;
+    v->count = table[2];
+    memset(v->listed, 0, v->count);
+    return ReadDrawList(v, 0x006dcbb4, 2) && ReadDrawList(v, 0x006dd5a4, 5) &&
+           ReadGame(manager + 0x64, after, sizeof(after)) && !memcmp(table, after, sizeof(table)) &&
+           ReadGame(0x087b8d7c, &end, 4) && end == manager &&
+           ReadGame(0x0877c524, &frame, 4) && frame == v->frame &&
+           ReadGame(0x0877c568, &seconds, 4) && seconds == v->seconds;
+}
+
+static BOOL MatchRenderRow(SparkTrace *t, const SparkFrame *v)
+{
+    unsigned j = t->row;
+    const unsigned *r;
+    if (j >= v->count || v->record[j][0x54/4] != (unsigned)t->fluid) {
+        for (j = 0; j < v->count && v->record[j][0x54/4] != (unsigned)t->fluid; ++j) {}
+        if (j == v->count) return FALSE;
+    }
+    r = v->record[j];
+    if (!t->owner || r[0x64/4] != t->owner || r[0x3c/4] != (unsigned)t->counter ||
+        r[0x2c/4] != (t->colour ? 5u : 2u) || !r[0x34/4] || !r[0x58/4] ||
+        r[0x5c/4] || r[0x68/4] || (t->gameId && t->gameId != r[0x58/4])) return FALSE;
+    t->row = j;
+    t->gameId = r[0x58/4];
+    return TRUE;
+}
+
+static void ObserveRender(SparkStudy *study, const SparkFrame *v)
+{
+    unsigned i;
+    BOOL advance = v && v->frame > study->lastFrame && v->seconds > study->lastSeconds;
+    BOOL reset = v && (v->frame < study->lastFrame || v->seconds < study->lastSeconds);
+    if (!v) ++study->invalidFrames;
+    else {
+        if (advance) ++study->renderFrames;
+        study->lastFrame = v->frame;
+        study->lastSeconds = v->seconds;
+    }
+    for (i = 0; i < study->used; ++i) {
+        SparkTrace *t = &study->trace[i];
+        const unsigned *r;
+        if (t->passed || !t->peak || t->lost || t->changed || t->refilled) continue;
+        if (!v || reset) { t->clearFrames = 0; continue; }
+        if (!MatchRenderRow(t, v)) {
+            t->changed = TRUE;
+            t->clearFrames = 0;
+            continue;
+        }
+        r = v->record[t->row];
+        if (v->listed[t->row]) {
+            if (advance && !t->drained && r[0x38/4]) t->seenDraw = TRUE;
+            if (t->clearFrames || t->passed) t->relisted = TRUE;
+            t->clearFrames = 0;
+        } else if (r[0x38/4] || r[0x48/4]) {
+            if (t->clearFrames || t->passed) t->relisted = TRUE;
+            t->clearFrames = 0;
+        } else if (advance && t->seenDraw && t->drained && !t->relisted) {
+            ++t->clearFrames;
+        }
+    }
+}
+
+static void SampleRenderLists(SparkStudy *study)
+{
+    unsigned i;
+    ObserveRender(study, ReadSparkFrame(study->view) ? study->view : NULL);
+    for (i = 0; !study->suspended && i < study->used; ++i) {
+        const SparkTrace *t = &study->trace[i];
+        if (!t->passed && (t->refilled || t->relisted || t->changed || t->lost)) {
+            study->suspended = TRUE;
+            LogLine("Spark recycling suspended for this scene: unexpected lifetime or identity change");
+        }
+    }
+}
+
+/* The game's ID lookup uses binary search. Reject a disordered table, a
+ * stale record or particle IDs that could cease to round-trip through float. */
+static BOOL ReusableRecord(const SparkFrame *v, const SparkTrace *t)
+{
+    unsigned i, last = 0;
+    const unsigned *r;
+    if (t->row >= v->count || v->count > MAX_RENDER_FLUIDS) return FALSE;
+    for (i = 0; i < v->count; ++i) {
+        unsigned id = v->record[i][0x58/4];
+        if (id <= last || id >= 16777216) return FALSE;
+        last = id;
+    }
+    r = v->record[t->row];
+    return r[0x58/4] == t->gameId && r[0x30/4] && r[0x34/4] &&
+           r[0x50/4] >= 1000 && r[0x4c/4] <= 16777216 - 1000 &&
+           !r[0x48/4] && !r[0x38/4] && !v->listed[t->row];
+}
+
+static BOOL CheckSpark(SceneState *s, SparkTrace *t, SparkCheck *check)
+{
+    SparkStudy *study = &s->sparks;
+    unsigned manager, particles, n, j;
+    void **list;
+    ParticleData data = {0};
+    if (!study->view || !ReadSparkFrame(study->view) || !MatchRenderRow(t, study->view) ||
+        !ReadGame(0x087b8d7c, &manager, sizeof(manager)) ||
+        !InspectSparkTable(t, check, manager, 0x04ad1470)) return FALSE;
+    n = ((GetCount)*Slot(s->scene, VT_SCENE_COUNT))(s->scene, NULL);
+    list = ((GetFluids)*Slot(s->scene, VT_SCENE_FLUIDS))(s->scene, NULL);
+    if (!list || n != study->view->count) return FALSE;
+    for (j = 0; j < n && list[j] != t->fluid; ++j) {}
+    if (j == n || *(BYTE **)list[j] != g_core + 0x2afe0c || IsGpuFluid(list[j]) ||
+        !Matches(list[j], VT_FLUID_WRITEDATA, 0xfacb0, NULL)) return FALSE;
+    ((GetWriteData)*Slot(list[j], VT_FLUID_WRITEDATA))(list[j], NULL, &data);
+    if (!data.count || data.count != t->counter ||
+        !ReadGame((UINT_PTR)data.count, &particles, sizeof(particles))) return FALSE;
+    check->listed = study->view->listed[t->row];
+    if (check->listed || check->queued || check->cached || particles) {
+        if (particles) t->refilled = TRUE;
+        if (t->clearFrames) t->relisted = TRUE;
+        t->clearFrames = 0;
+        if (t->refilled || t->relisted) {
+            study->suspended = TRUE;
+            LogLine("Spark recycling suspended for this scene: activity returned before reuse");
+        }
+        return TRUE; /* known busy, RenderCandidate rejects it */
+    }
+    return ReusableRecord(study->view, t);
+}
+
+static BOOL RenderCandidate(const SparkTrace *t, const SparkCheck *check)
+{
+    return t->drained && !t->passed && !t->lost && !t->refilled && !t->changed && !t->relisted &&
+           t->ownerSeen && t->seenDraw && t->clearFrames >= RENDER_HOLD && !check->listed &&
+           !check->queued && !check->cached && check->present == 0 &&
+           t->gameId && check->id == t->gameId && t->owner && check->object == t->owner;
+}
+
+static unsigned NextBurst(const SceneState *s)
+{
+    return s->created + s->sparks.reuse[0] + s->sparks.reuse[1] + 1;
+}
+
+/* Only real allocations enter here. Overflow stays independent until scene exit. */
+static void TrackSpark(SceneState *s, void *fluid, unsigned colour, unsigned owner)
+{
+    SparkStudy *study = &s->sparks;
+    unsigned j, *slots = study->slots[colour];
+    SparkTrace *t;
+    if (study->used == MAX_TRACKED) {
+        if (!study->skipped++) LogLine("Spark diagnostic limit reached, further bursts unmeasured");
+        return;
+    }
+    for (j = 0; j < study->used; ++j)
+        if (!study->trace[j].passed && study->trace[j].fluid == fluid) study->trace[j].lost = TRUE;
+    t = &study->trace[study->used++];
+    t->fluid = fluid;
+    t->owner = owner;
+    if (study->view) t->ownerSeen = SparkObjectState(0x04ad1470, owner) == 1;
+    t->number = NextBurst(s);
+    t->colour = colour;
+    t->birth = s->simCalls;
+    for (j = 0; j < SPARK_SLOTS; ++j) {
+        if (slots[j]) continue;
+        slots[j] = study->used;
+        ++study->fresh[colour];
+        return;
+    }
+    ++study->overflow[colour];
+}
+
+/* Reserve before returning to the script. The old trace becomes history,
+ * so two simultaneous requests cannot share a live generation. */
+static unsigned RecycleSpark(SceneState *s, unsigned colour, unsigned owner,
+                             BOOL (*inspect)(SceneState *, SparkTrace *, SparkCheck *))
+{
+    SparkStudy *study = &s->sparks;
+    unsigned j, *slots;
+    char msg[320];
+    if (!owner || colour > 1 || study->disabled || study->suspended || study->used >= MAX_TRACKED) return 0;
+    slots = study->slots[colour];
+    for (j = 0; j < SPARK_SLOTS; ++j) {
+        SparkCheck check;
+        SparkTrace *t, *next;
+        if (!slots[j]) break;
+        t = &study->trace[slots[j] - 1];
+        if (t->passed || t->lost || t->refilled || !t->drained || t->changed || t->relisted ||
+            t->colour != colour || t->owner == owner) continue;
+        if (!inspect(s, t, &check)) {
+            t->clearFrames = 0;
+            if (!study->unknown++) LogLine("Spark check unavailable: unverified game record, skipping slot");
+            continue;
+        }
+        sprintf_s(msg, sizeof(msg), "Spark check #%u before #%u: id=%u queued=%u cached=%u "
+                  "objectIndex=%u objectPresent=%d emptyForCalls=%u ownerSeen=%d drawn=%d listed=%d clearFrames=%u eligible=%d",
+                  t->number, NextBurst(s), check.id, check.queued, check.cached,
+                  check.object, check.present, s->simCalls - t->firstEmpty,
+                  t->ownerSeen, t->seenDraw, check.listed, t->clearFrames, RenderCandidate(t, &check));
+        LogLine(msg);
+        if (check.queued || check.cached) ++study->queued;
+        if (check.present > 0) ++study->ownerPresent;
+        if (check.present < 0) ++study->ownerUnknown;
+        if (!RenderCandidate(t, &check)) {
+            ++study->blocked;
+            if (study->suspended) return 0;
+            if (!t->seenDraw) ++study->neverDrawn;
+            else if (t->clearFrames < RENDER_HOLD) ++study->pending;
+            continue;
+        }
+        next = &study->trace[study->used++];
+        next->number = NextBurst(s);
+        next->owner = owner;
+        next->ownerSeen = next->recycled = TRUE;
+        next->gameId = t->gameId;
+        next->fluid = t->fluid;
+        next->counter = t->counter;
+        next->colour = colour;
+        next->birth = s->simCalls;
+        t->passed = TRUE;
+        slots[j] = study->used;
+        ++study->reuse[colour];
+        ++s->cpuSparks[colour];
+        sprintf_s(msg, sizeof(msg), "Chronos %s spark: CPU, recycled #%u as #%u id=%u slot=%u clearFrames=%u",
+                  colour ? "negative" : "positive", t->number, next->number, t->gameId, j+1, t->clearFrames);
+        LogLine(msg);
+        return t->gameId;
+    }
+    return 0;
+}
+
+/* The game wraps each newly created NxFluid in a record that owns its
+ * buffers and releases it at teardown. Recycle the integer ID before
+ * allocation, never return a borrowed NxFluid to a second owning record.
+ * The normal script continuation looks the ID up and assigns owner.id.
+ * Phys_AddParticle still generates new particle IDs and writes every spark. */
+typedef unsigned (__fastcall *GameCreate)(void *, void *, const unsigned *, unsigned);
+static unsigned __fastcall GameSpark(void *game, void *edx, const unsigned *desc, unsigned create)
+{
+    unsigned spark = TaggedRequest();
+    if (g_recycle && spark && create == 1 && (UINT_PTR)game == 0x087b8d78 && desc &&
+        desc[0x2c/4] == (spark == 1 ? 2u : 5u)) {
+        unsigned manager, scene;
+        if (ReadGame((UINT_PTR)game + 4, &manager, 4) && manager <= UINT_MAX - 8 &&
+            ReadGame(manager + 4, &scene, 4)) {
+            SceneState *s = FindScene((void *)scene);
+            if (s && s->cpu && s->canPace && s->sparks.view && !s->sparks.suspended &&
+                s->sparks.thread == GetCurrentThreadId() && s->sparks.sampledCall &&
+                s->sparks.sampledCall == s->simCalls) {
+                unsigned owner = ScriptOwner();
+                if (SparkObjectState(0x04ad1470, owner) == 1) {
+                    unsigned id = RecycleSpark(s, spark - 1, owner, CheckSpark);
+                    if (id) return id;
+                }
+            }
+        }
+    }
+    return ((GameCreate)0x0040a45c)(game, edx, desc, create);
+}
+
+/* In addition to the in-memory signatures, restrict the call-site change
+ * to the executable accepted by chronos.py. Hash once at SDK startup. */
+static BOOL RecycleImage(const WCHAR *path)
+{
+    static const BYTE expected[32] = {
+        0xcf,0xb8,0xa6,0x11,0x57,0x77,0xd8,0x4d,0x17,0x75,0xe7,0xd9,0xb4,0x80,0x5d,0x7e,
+        0x42,0xcd,0x9a,0xfb,0x67,0xc5,0xe6,0xa5,0xad,0x1e,0x63,0x43,0xfd,0x8d,0xbe,0x65
+    };
+    HCRYPTPROV provider = 0;
+    HCRYPTHASH hash = 0;
+    BYTE data[8192], digest[32];
+    DWORD bytes, len = sizeof(digest);
+    BOOL ok = FALSE;
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    if (CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+        CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash)) {
+        while (ReadFile(file, data, sizeof(data), &bytes, NULL)) {
+            if (!bytes) {
+                ok = CryptGetHashParam(hash, HP_HASHVAL, digest, &len, 0) &&
+                     len == sizeof(expected) && !memcmp(digest, expected, sizeof(expected));
+                break;
+            }
+            if (!CryptHashData(hash, data, bytes, 0)) break;
+        }
+    }
+    if (hash) CryptDestroyHash(hash);
+    if (provider) CryptReleaseContext(provider, 0);
+    CloseHandle(file);
+    return ok;
+}
+
+static BOOL VerifiedGame(void)
+{
+    static int result;
+    if (!result) {
+        WCHAR path[MAX_PATH];
+        DWORD len = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
+        result = len && len < ARRAYSIZE(path) && RecycleImage(path) ? 1 : -1;
+    }
+    return result == 1;
+}
+
+/* Install once on the serial game script thread during its first tagged
+ * CPU creation. Only the target of the verified script call changes in
+ * memory. Keep the loader resident while the game references it. */
+static BOOL InstallRecycling(void)
+{
+    BYTE *call = (BYTE *)0x005bdda6;
+    DWORD relative = (DWORD)(UINT_PTR)GameSpark - (DWORD)(UINT_PTR)(call + 5), old, unused;
+    HMODULE self;
+    if (!g_recycle || !SparkRenderLayout() ||
+        memcmp(call - 15, "\x6a\x01\x8d\x84\x24\x98\x00\x00\x00\x50\xb9\x78\x8d\x7b\x08\xe8", 16) ||
+        memcmp(call + 5, "\x8b\x0d\x58\xd2\x77\x08\x89\x44\x24\x10", 10) ||
+        memcmp((const void *)0x0040a45c, "\xe9\x5f\x78\x16\x00", 5) ||
+        memcmp((const void *)0x005bde2f, "\x89\x46\x64\xe8", 4) ||
+        memcmp((const void *)0x0056e410, "\x8b\x51\x48\x83\xc8\xff\x3b\x51\x50", 9)) return FALSE;
+    if (!memcmp(call + 1, &relative, sizeof(relative))) return TRUE;
+    if (memcmp(call + 1, "\xb1\xc6\xe4\xff", 4) ||
+        !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            (LPCSTR)GameSpark, &self) ||
+        !VirtualProtect(call + 1, sizeof(relative), PAGE_EXECUTE_READWRITE, &old)) return FALSE;
+    memcpy(call + 1, &relative, sizeof(relative));
+    if (!FlushInstructionCache(GetCurrentProcess(), call, 5) ||
+        !VirtualProtect(call + 1, sizeof(relative), old, &unused)) {
+        memcpy(call + 1, "\xb1\xc6\xe4\xff", 4);
+        FlushInstructionCache(GetCurrentProcess(), call, 5);
+        VirtualProtect(call + 1, sizeof(relative), old, &unused);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void *CreateRoutedFluid(void *scene, void *edx, const void *desc, unsigned spark)
 {
     SceneState *s = FindScene(scene);
     const unsigned *d = desc;
@@ -914,7 +1795,32 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
             LogTiming("  finer step applied to", comp, step, iter, method);
         }
     }
-    if (hardware && comp) {
+    if (hardware && comp && (spark == 1 || spark == 2) && !g_multiGpu) {
+        fluid = TryCPU(s, desc);
+        if (fluid) {
+            char msg[128];
+            ++s->cpuSparks[spark - 1];
+            sprintf_s(msg, sizeof(msg), "Chronos %s spark: %s, created #%u",
+                      spark == 1 ? "positive" : "negative",
+                      IsGpuFluid(fluid) ? "unexpected GPU backend" : "CPU", NextBurst(s));
+            LogLine(msg);
+            if (!s->sparks.disabled && !IsGpuFluid(fluid)) {
+                if (!s->sparks.used) {
+                    if (SparkRenderLayout())
+                        s->sparks.view = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(SparkFrame));
+                    if (s->sparks.view && s->canPace && InstallRecycling()) {
+                        s->sparks.thread = GetCurrentThreadId();
+                        LogLine("RC6 recycling active: three slots per colour, 60 clear rendered frames");
+                    } else LogLine("RC6 recycling inactive: independent CPU fluids only");
+                }
+                TrackSpark(s, fluid, spark - 1, s->sparks.view ? ScriptOwner() : 0);
+            }
+        } else {
+            ++s->sparkRetries;
+            LogLine("Chronos CPU spark unavailable, retrying normal route");
+        }
+    }
+    if (!fluid && hardware && comp) {
         /* The game's compartment first, then extra GPU compartments, then the CPU.
          * A compartment already holding 16 live GPU fluids is skipped. */
         BOOL full;
@@ -936,7 +1842,7 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
                 if (++s->fallbacks == 1) LogLine("First CPU fallback: all GPU compartments full");
             }
         }
-    } else {
+    } else if (!fluid) {
         fluid = g_origCreateFluid(scene, edx, desc);
         if (!fluid && hardware) {
             ++s->unknown;
@@ -946,6 +1852,7 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
     }
     if (fluid) {
         if (!HookProperties(fluid) && !s->created) LogLine("Some fluid setters unavailable");
+        if (!s->created) StartSceneTimer(s);
         ++s->created;
         {
             unsigned live = ((GetCount)*Slot(scene, VT_SCENE_COUNT))(scene, NULL);
@@ -961,6 +1868,15 @@ static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *des
         s->worstTicks = max(s->worstTicks, end.QuadPart - start.QuadPart);
     }
     return fluid;
+}
+
+static void *__fastcall Hook_CreateFluid(void *scene, void *edx, const void *desc)
+{
+    unsigned spark = 0;
+    if (g_sparkLayout && (UINT_PTR)_ReturnAddress() == 0x587552) {
+        spark = TaggedRequest();
+    }
+    return CreateRoutedFluid(scene, edx, desc, spark);
 }
 
 static void __fastcall Hook_ReleaseScene(void *sdk, void *edx, void *scene)
@@ -986,6 +1902,8 @@ static void *__fastcall Hook_CreateScene(void *sdk, void *edx, const void *desc)
     s = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
     if (!s) return scene;
     s->scene = scene;
+    s->sparks.disabled = !Enabled("CRYO_PHYSX_SPARK_DIAG", TRUE);
+    s->cost.enabled = !s->sparks.disabled && Enabled("CRYO_PHYSX_SPARK_COST", TRUE);
     AcquireSRWLockExclusive(&g_lock);
     if (Patch(scene, VT_SCENE_CREATEFLUID, 0x141600, Hook_CreateFluid, (void **)&g_origCreateFluid)) {
         s->next = g_scenes;
@@ -999,9 +1917,11 @@ static void *__fastcall Hook_CreateScene(void *sdk, void *edx, const void *desc)
         LogLine("Unknown createCompartment slot, compartments made on demand");
     timing = s && Matches(scene, VT_SCENE_GETTIMING, 0x139e60, NULL) &&
              Patch(scene, VT_SCENE_SETTIMING, 0x139dc0, Hook_SetTiming, (void **)&g_origSetTiming);
-    if (timing && !(Patch(scene, VT_SCENE_SIMULATE, 0x13f260, Hook_Simulate, (void **)&g_origSimulate) &&
-                    Patch(scene, VT_SCENE_FETCHRESULTS, 0x147d00, Hook_FetchResults, (void **)&g_origFetchResults)))
-        LogLine("Unknown simulate/fetchResults slot, physics timeline unavailable");
+    if (timing) {
+        s->canPace = Patch(scene, VT_SCENE_SIMULATE, 0x13f260, Hook_Simulate, (void **)&g_origSimulate) &&
+                     Patch(scene, VT_SCENE_FETCHRESULTS, 0x147d00, Hook_FetchResults, (void **)&g_origFetchResults);
+        if (!s->canPace) LogLine("Unknown simulate/fetchResults slot, physics timeline unavailable");
+    }
     ReleaseSRWLockExclusive(&g_lock);
     if (timing) {
         float step;
@@ -1122,6 +2042,11 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
      * compartments were in use together, whether made mid-fight or at load. The one
      * extra compartment only gained a few fps at the busiest moments. */
     g_multiGpu = MultiGpuSetting();
+    g_capHz = TimerSetting();
+    g_sparkLayout = !g_multiGpu && SparkLayoutSupported();
+    g_recycle = g_sparkLayout && Enabled("CRYO_PHYSX_RECYCLE", TRUE) && VerifiedGame();
+    LogLine(g_sparkLayout ? "Chronos CPU routing ready for tagged sparks" :
+                            "Chronos CPU routing unavailable, keeping normal routing");
     {
         char value[8];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_STEP", value, sizeof(value));
@@ -1139,10 +2064,10 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     ok = Patch(sdk, VT_SDK_RELEASESCENE, 0x12f080, Hook_ReleaseScene, (void **)&g_origReleaseScene) &&
          Patch(sdk, VT_SDK_CREATESCENE, 0x130810, Hook_CreateScene, (void **)&g_origCreateScene);
     ReleaseSRWLockExclusive(&g_lock);
-    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d multigpu=%d profile=%d step=%u%s address space %u MB, "
+    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d multigpu=%d profile=%d step=%u%s timer=%u address space %u MB, "
               "GPU pools %u MB%s%s",
               ok, g_compare, g_predict, g_multiGpu, g_profile, g_stepHz,
-              !g_stepHz ? " (game timing)" : g_stepScene ? " (scene+fluids)" : " (fluids)",
+              !g_stepHz ? " (game timing)" : g_stepScene ? " (scene+fluids)" : " (fluids)", g_capHz,
               (unsigned)((AddressLimit() >> 20) + 1), g_poolSize >> 20,
               g_gpuHeapMb ? " (enlarged)" : "", pool ? ", gauge on" : ", no gauge");
     LogLine(msg);

@@ -401,10 +401,505 @@ static void Smoke(void)
     puts("Real PhysX SDK test passed");
 }
 
-int main(void)
+static double MeanSleepMs(void)
+{
+    LARGE_INTEGER hz, start, end;
+    int i;
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&start);
+    for (i = 0; i < 40; ++i) Sleep(1);
+    QueryPerformanceCounter(&end);
+    return 1000.0 * (end.QuadPart - start.QuadPart) / (40 * hz.QuadPart);
+}
+
+/* A fixed amount of simulated game work followed by the engine's Sleep(1).
+ * Measure the limiter itself, without assuming scheduler wake-up precision. */
+static void PacingLoad(SceneState *s, unsigned workMs)
+{
+    LARGE_INTEGER start, now;
+    unsigned i, iterations = 60;
+    LONGLONG hz = g_qpf.QuadPart, work = workMs * hz / 1000;
+    s->winPace = s->winWaits = 0;
+    QueryPerformanceCounter(&start);
+    s->simLast = start.QuadPart;
+    for (i = 0; i < iterations; ++i) {
+        do { QueryPerformanceCounter(&now); } while (now.QuadPart - s->simLast < work);
+        Sleep(1);
+        QueryPerformanceCounter(&now);
+        PaceScene(s, &now);
+        assert(s->frameTimer && (now.QuadPart - s->simLast) * 60 >= hz);
+        s->simLast = now.QuadPart;
+    }
+    if (workMs >= 17) assert(!s->winWaits && !s->winPace);
+    printf("Pacing: %u ms work + Sleep(1), %.2f calls/s, %u/%u waits, %.3f ms wait per call\n",
+           workMs, (double)iterations * hz / (now.QuadPart - start.QuadPart), s->winWaits,
+           iterations, 1000.0 * s->winPace / hz / iterations);
+}
+
+static void PacingTest(void)
+{
+    SceneState a = {0}, b = {0};
+    double before, during, after;
+    QueryPerformanceFrequency(&g_qpf);
+    assert(!PacingDelay(0, 1, 10000000, 60));
+    assert(!PacingDelay(2, 1, 10000000, 60));
+    assert(PacingDelay(1, 1, 10000000, 60) == 166667);
+    assert(PacingDelay(1, 166667, 10000000, 60) == 1);
+    assert(!PacingDelay(1, 166668, 10000000, 60));
+    assert(!PacingDelay(1, 50000001, 10000000, 60));
+    assert(PacingDelay(1, 1, 10000000, 50) == 200000);
+    assert(!PacingDelay(1, 1, 10000000, 0));
+    /* Default on at 60 Hz; 0 turns it off; 30-240 sets the cap; others mean 60. */
+    SetEnvironmentVariableA("CRYO_PHYSX_TIMER", NULL);
+    assert(TimerSetting() == 60);
+    SetEnvironmentVariableA("CRYO_PHYSX_TIMER", "0");
+    assert(TimerSetting() == 0);
+    SetEnvironmentVariableA("CRYO_PHYSX_TIMER", "50");
+    assert(TimerSetting() == 50);
+    SetEnvironmentVariableA("CRYO_PHYSX_TIMER", "20");
+    assert(TimerSetting() == 60);
+    SetEnvironmentVariableA("CRYO_PHYSX_TIMER", "abc");
+    assert(TimerSetting() == 60);
+    SetEnvironmentVariableA("CRYO_PHYSX_TIMER", NULL);
+    g_capHz = 0;
+    a.canPace = TRUE;
+    StartSceneTimer(&a);
+    assert(!a.frameTimer);
+    g_capHz = 60;
+    before = MeanSleepMs();
+    StartSceneTimer(&b);
+    assert(!b.frameTimer); /* Never enable high resolution without the cap hook. */
+    b.canPace = TRUE;
+    g_capHz = 50;
+    StartSceneTimer(&a);
+    g_capHz = 60;
+    StartSceneTimer(&a);
+    StartSceneTimer(&b);
+    assert(a.frameTimer && b.frameTimer);
+    assert(a.capHz == 50 && b.capHz == 60);
+    StopSceneTimer(&a);
+    StopSceneTimer(&a);
+    assert(!a.frameTimer && !a.capHz && b.frameTimer && b.capHz == 60);
+    during = MeanSleepMs();
+    PacingLoad(&b, 7);
+    PacingLoad(&b, 19);
+    StopSceneTimer(&b);
+    assert(!b.frameTimer);
+    after = MeanSleepMs();
+    printf("Passed: default timer and cap setting, overlapping scenes. Mean Sleep(1) before/during/after %.3f/%.3f/%.3f ms\n",
+           before, during, after);
+    g_qpf.QuadPart = 1000000;
+    RecordFetch(&a, 7999);
+    RecordFetch(&a, 8000);
+    RecordFetch(&a, 24999);
+    a.fallbacks = 1;
+    RecordFetch(&a, 25000);
+    RecordFetch(&a, 60000);
+    assert(a.fetchCalls[0] == 3 && a.fetchSlow[0] == 2 && !a.fetchVerySlow[0] && a.fetchPeak[0] == 24999);
+    assert(a.fetchCalls[1] == 2 && a.fetchSlow[1] == 2 && a.fetchVerySlow[1] == 2 && a.fetchPeak[1] == 60000);
+    assert(a.winFetch == 125998 && a.winFetchMax == 60000);
+    QueryPerformanceFrequency(&g_qpf);
+    puts("Passed: fetch wait counters and thresholds across CPU fallback");
+}
+
+static unsigned testManager[0x70/4], testFluid[0x6c/4], testObjects[3];
+static BOOL InspectFixture(SceneState *s, SparkTrace *t, SparkCheck *check)
+{
+    (void)s;
+    return InspectSparkTable(t, check, (unsigned)testManager, (unsigned)testObjects);
+}
+
+static void RenderTest(void)
+{
+    SparkStudy study = {0};
+    SparkFrame v = {0};
+    SparkTrace *t = study.trace;
+    unsigned counter = 0, i, index = 0, list[5] = {(unsigned)&index, 1, 1, 0, 2};
+    SparkCheck c = {10, 0, 0, 7, 0, FALSE};
+    unsigned *r = v.record[0];
+    study.used = v.count = 1;
+    t->owner = 7;
+    t->fluid = r;
+    t->counter = &counter;
+    r[0x2c/4] = 2;
+    r[0x34/4] = 1;
+    r[0x38/4] = 1000;
+    r[0x3c/4] = (unsigned)&counter;
+    r[0x54/4] = (unsigned)t->fluid;
+    r[0x58/4] = 10;
+    r[0x64/4] = 7;
+    assert(!ReadDrawList(&v, (unsigned)list, 5));
+    index = 1;
+    assert(!ReadDrawList(&v, (unsigned)list, 2));
+    index = 0;
+    assert(ReadDrawList(&v, (unsigned)list, 2));
+    assert(!ReadDrawList(&v, (unsigned)list, 2)); /* duplicate */
+    ObserveSpark(t, 1000, 1);
+    v.seconds = 1; v.frame = 1;
+    ObserveRender(&study, &v);
+    assert(t->seenDraw && t->gameId == 10 && !t->clearFrames);
+    for (i = 2; i <= 4; ++i) ObserveSpark(t, 0, i);
+    r[0x38/4] = 0;
+    v.seconds++; v.frame++;
+    ObserveRender(&study, &v);
+    assert(!t->clearFrames && !RenderCandidate(t, &c)); /* old draw entry */
+    v.listed[0] = 0;
+    v.frame++;
+    ObserveRender(&study, &v);
+    assert(!t->clearFrames); /* stalled render clock */
+    v.seconds++; v.frame++;
+    ObserveRender(&study, &v);
+    ObserveRender(&study, &v);
+    assert(t->clearFrames == 1);
+    ObserveRender(&study, NULL);
+    assert(!t->clearFrames && study.invalidFrames == 1);
+    for (i = 0; i < RENDER_HOLD; ++i) {
+        assert(!RenderCandidate(t, &c));
+        v.seconds++; v.frame++;
+        ObserveRender(&study, &v);
+    }
+    assert(!RenderCandidate(t, &c)); /* no positive evidence the owner existed */
+    t->ownerSeen = TRUE;
+    assert(RenderCandidate(t, &c));
+    c.present = -1; assert(!RenderCandidate(t, &c));
+    c.present = 1; assert(!RenderCandidate(t, &c));
+    c.present = 0; c.listed = TRUE; assert(!RenderCandidate(t, &c));
+    c.listed = FALSE; c.object = 8; assert(!RenderCandidate(t, &c));
+    c.object = 7; c.id = 11; assert(!RenderCandidate(t, &c));
+    c.id = 10;
+    r[0x30/4] = 1;
+    r[0x50/4] = 999;
+    assert(!ReusableRecord(&v, t));
+    r[0x50/4] = 1000;
+    assert(ReusableRecord(&v, t));
+    v.count = 2;
+    v.record[1][0x58/4] = 9;
+    assert(!ReusableRecord(&v, t));
+    v.count = 1;
+    r[0x4c/4] = 16777215;
+    assert(!ReusableRecord(&v, t));
+    v.listed[0] = 1;
+    ObserveRender(&study, &v);
+    assert(t->relisted && !RenderCandidate(t, &c));
+    r[0x58/4] = 12;
+    ObserveRender(&study, &v);
+    assert(t->changed);
+    memset(&study, 0, sizeof(study));
+    study.used = 1;
+    t->colour = 1; t->owner = 7; t->fluid = r; t->counter = &counter;
+    r[0x2c/4] = list[4] = 5;
+    v.listed[0] = 0;
+    ObserveSpark(t, 999, 1);
+    ObserveRender(&study, &v);
+    assert(!t->seenDraw && !t->changed);
+    assert(ReadDrawList(&v, (unsigned)list, 5));
+    r[0x38/4] = 999; v.seconds++; v.frame++;
+    ObserveRender(&study, &v);
+    assert(t->seenDraw && !t->changed);
+    puts("Passed: draw lists, owner, sorted IDs, capacity, 60 render updates, failed reads and late references");
+}
+
+static void SparkStudyTest(void)
+{
+    SceneState s = {0};
+    SparkStudy *study = &s.sparks;
+    SparkTrace *t = study->trace;
+    unsigned i, handles[MAX_TRACKED + 1], ids[] = {1, 3, 7}, count = 0;
+    SparkCheck check;
+    TrackSpark(&s, handles, 0, 7);
+    t->counter = &count;
+    testManager[0x64/4] = (unsigned)testFluid;
+    testManager[0x6c/4] = 1;
+    testFluid[0x54/4] = (unsigned)t->fluid;
+    testFluid[0x3c/4] = (unsigned)&count;
+    testFluid[0x58/4] = 10;
+    testFluid[0x2c/4] = 2;
+    testFluid[0x64/4] = 7;
+    testObjects[0] = (unsigned)ids;
+    testObjects[2] = ARRAYSIZE(ids);
+    assert(InspectFixture(&s, t, &check) && check.id == 10 && check.present == 1);
+    assert(!SparkObjectState((unsigned)testObjects, 4));
+    assert(SparkObjectState(0, 1) < 0);
+    for (i = 1; i <= 5; ++i) ObserveSpark(t, 0, i);
+    assert(!t->drained && !t->zeros);
+    ObserveSpark(t, 1000, 6);
+    ObserveSpark(t, 0, 7);
+    ObserveSpark(t, 1, 8);
+    ObserveSpark(t, 0, 9);
+    ObserveSpark(t, 0, 10);
+    assert(!t->drained);
+    ObserveSpark(t, 0, 11);
+    assert(t->drained == 11 && t->firstEmpty == 9 && t->peak == 1000);
+    s.simCalls = 72;
+    t->gameId = 10; t->ownerSeen = t->seenDraw = TRUE; t->clearFrames = RENDER_HOLD;
+    assert(!RecycleSpark(&s, 0, 11, InspectFixture) && study->ownerPresent == 1);
+    ids[2] = 8;
+    assert(!RecycleSpark(&s, 0, 7, InspectFixture)); /* same emitter */
+    assert(!RecycleSpark(&s, 1, 11, InspectFixture)); /* opposite colour */
+    testFluid[0x48/4] = 1;
+    assert(!RecycleSpark(&s, 0, 11, InspectFixture));
+    TrackSpark(&s, handles+1, 0, 11);
+    testFluid[0x48/4] = 0;
+    testFluid[0x38/4] = 2;
+    assert(!RecycleSpark(&s, 0, 12, InspectFixture));
+    TrackSpark(&s, handles+2, 0, 12);
+    testFluid[0x38/4] = 0;
+    assert(study->queued == 2 && study->fresh[0] == 3);
+    testFluid[0x3c/4] = 0;
+    assert(!RecycleSpark(&s, 0, 13, InspectFixture));
+    TrackSpark(&s, handles+3, 0, 13);
+    assert(study->unknown == 1 && study->overflow[0] == 1);
+    assert(!t->clearFrames);
+    t->clearFrames = RENDER_HOLD;
+    testFluid[0x3c/4] = (unsigned)&count;
+    TrackSpark(&s, handles+4, 1, 14);
+    assert(study->fresh[1] == 1 && !study->reuse[1]);
+    study->suspended = TRUE;
+    assert(!RecycleSpark(&s, 0, 15, InspectFixture));
+    study->suspended = FALSE;
+    assert(RecycleSpark(&s, 0, 15, InspectFixture) == 10);
+    assert(t->passed && study->slots[0][0] == 6 && study->trace[5].recycled);
+    assert(study->trace[5].fluid == handles && study->trace[5].owner == 15);
+    assert(!RecycleSpark(&s, 0, 16, InspectFixture)); /* already reserved */
+    TrackSpark(&s, handles+6, 0, 16);
+    assert(study->reuse[0] == 1 && study->overflow[0] == 2);
+    ObserveSpark(&study->trace[5], 1000, 73);
+    assert(!study->trace[5].refilled && !t->refilled);
+    TrackSpark(&s, handles, 1, 17);
+    assert(study->trace[5].lost && !t->lost);
+    for (i = study->used; i <= MAX_TRACKED; ++i) TrackSpark(&s, handles+i, 1, i+20);
+    assert(study->used == MAX_TRACKED && study->skipped == 1);
+    assert(!RecycleSpark(&s, 0, 20, InspectFixture));
+    puts("Passed: spark drain, refill, game queues, ID lookup, slot reservation, overlap and limits");
+}
+
+/* Use the source-included proxy in a separate process. Feed script markers
+ * from a fixture instead of needing a running game to test dispatch. */
+/* Same scene, same objects and timing settings. Only the SDK test varies
+ * elapsed time. The two GPU fluids are empty and there is no level geometry. */
+static void CheckCosts(SceneState *s, unsigned particles)
+{
+    unsigned i, fetch[2] = {0}, simulate[2] = {0}, observe[2] = {0};
+    for (i = 0; i < 44; ++i) {
+        unsigned k = i % 2, seq = s->costs.published + 1;
+        const CostRow *r = &s->costs.rows[(seq - 1) % COST_ROWS];
+        ((PFN_Simulate)*Slot(s->scene, VT_SCENE_SIMULATE))(s->scene, NULL, (k + 1) / 60.0f);
+        assert(((PFN_FetchResults)*Slot(s->scene, VT_SCENE_FETCHRESULTS))(s->scene, NULL, 1, TRUE, NULL));
+        assert((unsigned)s->costs.published == seq && r->seq == seq && r->end == seq);
+        assert(r->call == s->simCalls && r->polls == 1 && r->sceneSteps == k+1 && r->cpuSteps == k+1);
+        assert(r->active == (particles ? 2u : 0u) && r->fluids == 4 && !r->gpuParticles);
+        assert(r->particles[0] == particles && r->particles[1] == particles && !(r->flags & ~COST_UNKNOWN_CYCLES));
+        if (i < 4) continue;
+        fetch[k] += r->fetchUs;
+        simulate[k] += r->simulateUs;
+        observe[k] += r->observeUs;
+    }
+    for (i = 0; i < 2; ++i)
+        printf("SDK test: %u CPU particles, %u step(s), mean simulate %.1f us, fetch %.1f us, observe %.1f us (20 samples)\n",
+               particles * 2, i+1, simulate[i]/20.0, fetch[i]/20.0, observe[i]/20.0);
+}
+
+static void SparkTest(void)
+{
+    unsigned sdkDesc[16] = {65536, 256, 2048}, error = 0, sd[64] = {0};
+    unsigned cd[7] = {1, NX_DC_GPU_AUTO, 0x42c80000, 8, 8, 0, 0x3f800000};
+    unsigned fd[FLUIDDESC_SIZE/4] = {0}, saved[FLUIDDESC_SIZE/4];
+    static float vars[4096], pos[1000][3], life[1000], out[4][1024][3];
+    unsigned count[4] = {0}, n = 1000, i;
+    void *sdk, *scene, *comp, *fluids[4];
+    SceneState *s;
+    SetEnvironmentVariableA("CRYO_PHYSX_SPARK_DIAG", NULL);
+    SetEnvironmentVariableA("CRYO_PHYSX_SPARK_COST", NULL);
+    SetEnvironmentVariableA("CRYO_PHYSX_TIMER", "60");
+    SetEnvironmentVariableA("CRYO_PHYSX_STEP", NULL);
+    SetEnvironmentVariableA("CRYO_PHYSX_MULTIGPU", NULL);
+    SetEnvironmentVariableA("CRYO_PHYSX_GPUHEAP", NULL);
+    sdk = Proxy_NxCreatePhysicsSDK(0x02070300, NULL, NULL, sdkDesc, &error);
+    assert(sdk && !g_sparkLayout && !g_multiGpu);
+    sd[0x24/4] = 0x3c888889; /* 1/60 */
+    sd[0x28/4] = 2;
+    sd[0x78/4] = 4;
+    scene = ((PFN_Method1)*Slot(sdk, VT_SDK_CREATESCENE))(sdk, NULL, sd);
+    assert(scene && (s = FindScene(scene)) != NULL);
+    comp = ((PFN_Method1)*Slot(scene, VT_SCENE_CREATECOMPARTMENT))(scene, NULL, cd);
+    assert(comp);
+    ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
+    fd[0x40/4] = 1024;
+    fd[0x48/4] = 0x41200000;
+    fd[0x4c/4] = 0x447a0000;
+    fd[0x50/4] = 0x40000000;
+    fd[0x54/4] = 0x40400000;
+    fd[0x58/4] = 0x3e800000;
+    fd[0x5c/4] = 8;
+    fd[0x60/4] = 0x41a00000;
+    fd[0x64/4] = 0x40c00000;
+    fd[0x98/4] = 1;
+    fd[0x9c/4] = 3;
+    fd[FLUIDDESC_FLAGS/4] = 4 | NX_FF_HARDWARE;
+    fd[FLUIDDESC_COMPARTMENT/4] = (unsigned)comp;
+    for (i = 0; i < n; ++i) {
+        life[i] = 2.25f;
+        pos[i][0] = (i % 10) * 0.2f;
+        pos[i][1] = ((i / 10) % 10) * 0.2f;
+        pos[i][2] = (i / 100) * 0.2f;
+    }
+    assert(!SparkRequest(vars, 4090, 2) && !SparkRequest(vars, 10, 4096));
+    for (i = 0; i < 4; ++i) {
+        BOOL tagged = i == 1 || i == 2;
+        unsigned route;
+        vars[100+26] = i < 2 ? 971.0f : 972.0f;
+        vars[100+27] = tagged ? vars[100+26] + 1000 : 0;
+        vars[50] = i < 2 ? 5.0f : 2.0f;
+        assert(!SparkRequest(vars, 100, 50));  /* wrong colour */
+        vars[50] = i < 2 ? 2.0f : 5.0f;
+        route = SparkRequest(vars, 100, 50);
+        assert(route == (tagged ? i : 0));
+        fd[0] = tagged ? (unsigned)&n : 0;
+        fd[1] = tagged ? (unsigned)pos : 0;
+        fd[3] = tagged ? (unsigned)life : 0;
+        fd[0x20/4] = tagged ? 12 : 0;
+        fd[0x28/4] = tagged ? 4 : 0;
+        fd[FLUIDDESC_FLAGS/4] = 0x3d; /* Active particle updates, as in the game. */
+        fd[0xb4/4] = (unsigned)&count[i];
+        fd[0xb8/4] = (unsigned)out[i];
+        fd[0xd4/4] = 12;
+        memcpy(saved, fd, sizeof(saved));
+        fluids[i] = CreateRoutedFluid(scene, NULL, fd, route);
+        assert(fluids[i] && IsGpu(fluids[i]) == !tagged);
+        assert(!memcmp(saved, fd, sizeof(saved)));
+    }
+    assert(s->cpu && s->cpuSparks[0] == 1 && s->cpuSparks[1] == 1);
+    assert(s->sparks.used == 2 && s->sparks.trace[0].fluid == fluids[1] && s->sparks.trace[1].fluid == fluids[2]);
+    assert(!s->sparkRetries && !s->fallbacks && s->peakGpu == 2 && s->created == 4);
+    /* A second SDK request can change the default while this timer is live.
+     * New scenes should skip pacing, but the first must still wait at 60 Hz. */
+    {
+        SceneState next = {0};
+        LARGE_INTEGER now;
+        void *again;
+        assert(s->frameTimer && g_capHz == 60);
+        SetEnvironmentVariableA("CRYO_PHYSX_TIMER", "0");
+        again = Proxy_NxCreatePhysicsSDK(0x02070300, NULL, NULL, sdkDesc, &error);
+        assert(again == sdk && !g_capHz);
+        next.canPace = TRUE;
+        StartSceneTimer(&next);
+        assert(!next.frameTimer);
+        QueryPerformanceCounter(&now);
+        s->simLast = now.QuadPart;
+        PaceScene(s, &now);
+        assert(s->frameTimer && (now.QuadPart - s->simLast) * 60 >= g_qpf.QuadPart);
+        s->simLast = 0;
+        ((void (__cdecl *)(void *))g_fn[9])(again);
+        puts("Passed: active scene keeps pacing after SDK timer setting changes to zero");
+    }
+    Timing(s->cpu, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
+    for (i = 0; i < 120; ++i) {
+        ((PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE))(scene, NULL, 1 / 60.0f);
+        assert(((PFN_FetchResults)*Slot(scene, VT_SCENE_FETCHRESULTS))(scene, NULL, 1, TRUE, NULL));
+        assert(count[1] == 1000 && count[2] == 1000);
+    }
+    assert(s->sparks.samples && s->sparks.trace[0].peak == 1000 && s->sparks.trace[1].peak == 1000);
+    assert(s->costs.published == 120 && s->costs.rows[0].seq == 65 && s->costs.rows[0].end == 65);
+    assert(s->costs.rows[0].active == 2 && s->costs.rows[0].bursts == 2);
+    PublishCost(s, 0); /* duplicate completion must not publish twice */
+    assert(s->costs.published == 120);
+    assert(!s->sparks.trace[0].drained && !s->sparks.trace[1].drained);
+    for (i = 0; i < 30; ++i) {
+        ((PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE))(scene, NULL, 1 / 60.0f);
+        assert(((PFN_FetchResults)*Slot(scene, VT_SCENE_FETCHRESULTS))(scene, NULL, 1, TRUE, NULL));
+    }
+    assert(!count[1] && !count[2]);
+    assert(s->sparks.trace[0].drained && s->sparks.trace[1].drained);
+    assert(!s->sparks.trace[0].lost && !s->sparks.trace[1].lost);
+    puts("Passed: two real CPU bursts expired, their live fluids were observed without releasing them");
+    CheckCosts(s, 0);
+    /* The standalone SDK has no game renderer. Use a fixture for that part,
+     * then add real particles to both expired fluids. One refill is
+     * unsolicited, the other is a new owner of the reserved negative ID. */
+    {
+        typedef void (__fastcall *AddBatch)(void *, void *, const unsigned *);
+        unsigned batch[16] = {0};
+        SparkTrace *t = &s->sparks.trace[0];
+        SparkTrace *negative = &s->sparks.trace[1];
+        unsigned ids[] = {2, 4, 6};
+        assert(!s->sparks.view && !t->seenDraw && !t->ownerSeen);
+        assert(!g_recycle && !VerifiedGame());
+        testObjects[0] = (unsigned)ids;
+        testObjects[2] = ARRAYSIZE(ids);
+        testManager[0x64/4] = (unsigned)testFluid;
+        testManager[0x6c/4] = 1;
+        testFluid[0x54/4] = (unsigned)fluids[2];
+        testFluid[0x3c/4] = (unsigned)&count[2];
+        testFluid[0x58/4] = negative->gameId = 103;
+        testFluid[0x2c/4] = 5;
+        testFluid[0x64/4] = negative->owner = 3;
+        negative->seenDraw = negative->ownerSeen = TRUE;
+        negative->clearFrames = RENDER_HOLD - 1;
+        assert(!RecycleSpark(s, 1, 6, InspectFixture));
+        ++negative->clearFrames;
+        assert(RecycleSpark(s, 1, 6, InspectFixture) == 103);
+        assert(!RecycleSpark(s, 1, 4, InspectFixture));
+        assert(s->sparks.trace[2].fluid == fluids[2] && negative->passed);
+        batch[0] = (unsigned)&n;
+        batch[1] = (unsigned)pos;
+        batch[3] = (unsigned)life;
+        batch[8] = 12;
+        batch[10] = 4;
+        ((AddBatch)*Slot(fluids[1], 0x24))(fluids[1], NULL, batch);
+        ((AddBatch)*Slot(s->sparks.trace[2].fluid, 0x24))(fluids[2], NULL, batch);
+        for (i = 0; i < 3; ++i) {
+            ((PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE))(scene, NULL, 1 / 60.0f);
+            assert(((PFN_FetchResults)*Slot(scene, VT_SCENE_FETCHRESULTS))(scene, NULL, 1, TRUE, NULL));
+        }
+        assert(count[1] == n && count[2] == n && t->refilled && !negative->refilled);
+        assert(s->sparks.trace[2].peak == n && !s->sparks.trace[2].refilled);
+        assert(((GetCount)*Slot(scene, VT_SCENE_COUNT))(scene, NULL) == 4);
+        CheckCosts(s, n);
+        assert(s->costs.rows[(s->costs.published-1) % COST_ROWS].bursts == 3);
+        puts("Passed: SDK refill on reserved ID, independent late refill detected, no extra allocations");
+    }
+    {
+        unsigned samples = s->sparks.samples, seq = s->costs.published;
+        const CostRow *row = &s->costs.rows[seq % COST_ROWS];
+        ((PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE))(scene, NULL, 0.001f);
+        assert(((PFN_FetchResults)*Slot(scene, VT_SCENE_FETCHRESULTS))(scene, NULL, 1, TRUE, NULL));
+        assert(row->seq == seq+1 && !row->sceneSteps && (row->flags & COST_ZERO_STEP));
+        assert(s->sparks.samples == samples);
+        s->cost.enabled = FALSE;
+        ((PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE))(scene, NULL, 1/60.0f);
+        assert(((PFN_FetchResults)*Slot(scene, VT_SCENE_FETCHRESULTS))(scene, NULL, 1, TRUE, NULL));
+        assert((unsigned)s->costs.published == seq+1 && s->sparks.samples == samples+1);
+        s->cost.enabled = TRUE;
+    }
+    for (i = 0; i < 4; ++i) ((ReleaseScene)*Slot(scene, 0x1a4))(scene, NULL, fluids[i]);
+    ((PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE))(scene, NULL, 1 / 60.0f);
+    assert(((PFN_FetchResults)*Slot(scene, VT_SCENE_FETCHRESULTS))(scene, NULL, 1, TRUE, NULL));
+    assert(s->sparks.trace[0].lost && !s->sparks.trace[1].lost && s->sparks.trace[2].lost);
+    assert(s->costs.rows[(s->costs.published-1) % COST_ROWS].flags & COST_UNKNOWN_SPARKS);
+    puts("Passed: cost trace wrap, active/idle counts, duplicate completion, zero steps, opt-out and release");
+    ((ReleaseScene)*Slot(sdk, VT_SDK_RELEASESCENE))(sdk, NULL, scene);
+    ((void (__cdecl *)(void *))g_fn[9])(sdk);
+    puts("Passed: two 1000-particle CPU sparks, GPU before and after, 120 steps, no overflow");
+}
+
+int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    if (argc == 3 && !strcmp(argv[1], "--verify-game")) {
+        WCHAR path[MAX_PATH];
+        assert(MultiByteToWideChar(CP_ACP, 0, argv[2], -1, path, MAX_PATH));
+        assert(RecycleImage(path) && !VerifiedGame());
+        puts("Passed: accepted game image and rejected test executable");
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--sparks")) {
+        SparkTest();
+        return 0;
+    }
+    PacingTest();
+    RenderTest();
+    SparkStudyTest();
     PoolTable();
     Smoke();
     return 0;

@@ -1,21 +1,133 @@
 """Exercise the optional installer on an isolated copy of the user's scripts."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import hashlib
 import chronos as c
 
 source = Path(__file__).resolve().parent.parent
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
     originals = {}
-    for name in c.FILES:
+    for name, digest in c.FILES.items():
         path = root / c.GFX / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        originals[path] = (source / c.GFX / name).read_bytes()
+        installed = source / c.GFX / name
+        backup = source / c.BACKUPS / (name + ".bak")
+        if not backup.exists():
+            backup = installed.with_name(installed.name + ".pre-chronos.bak")
+        originals[path] = (backup if backup.exists() else installed).read_bytes()
+        assert hashlib.sha256(originals[path]).hexdigest() == digest
         path.write_bytes(originals[path])
-    c.run(root, "install")
-    c.run(root, "install")
     gfx = root / c.GFX / "fluids.gfx"
+    assert c.run(root, "check") == "original"
+    # Simulate a failed write after one preset and the shared script changed.
+    real_write = c.write_atomic
+    def fail_third(path, data, staging):
+        assert staging == root / c.BACKUPS
+        if path.name == "negative_effect_physx.cfg":
+            raise OSError("simulated write failure")
+        real_write(path, data, staging)
+    with patch.object(c, "write_atomic", fail_third):
+        try:
+            c.run(root, "setup-once")
+        except OSError as e:
+            assert str(e) == "simulated write failure"
+        else:
+            raise AssertionError("Write failure was ignored")
+    assert all(path.read_bytes() == data for path, data in originals.items())
+    c.run(root, "setup-once")
+    c.run(root, "setup-once")
+    setup = gfx.read_bytes()
+    def check_tree():
+        # Simulate a loader that reads every file regardless of extension.
+        files = [p for p in (root / "Data").rglob("*") if p.is_file()]
+        assert set(files) == set(originals)
+        text = b"\n".join(p.read_bytes() for p in files)
+        for proc in (b"prt_fl(", b"CreateEmitter_positive_effect_physx", b"CreateEmitter_negative_effect_physx"):
+            assert text.count(b"procedure " + proc) == 1
+        for name in c.FILES:
+            assert (root / c.BACKUPS / (name + ".bak")).read_bytes() == originals[root / c.GFX / name]
+    check_tree()
+    # Reproduce a previous installation with three loadable .bak files.
+    for name in c.FILES:
+        active = root / c.GFX / name
+        old = active.with_name(active.name + ".pre-chronos.bak")
+        (root / c.BACKUPS / (name + ".bak")).rename(old)
+    try:
+        c.run(root, "check")
+    except ValueError as error:
+        assert "Duplicate scripts" in str(error)
+    else:
+        raise AssertionError("Duplicate scripts went undetected")
+    old.write_bytes(b"unrecognised backup")
+    try:
+        c.run(root, "setup-once")
+    except ValueError:
+        assert len(list((root / "Data").rglob("*.bak"))) == 3
+    else:
+        raise AssertionError("Modified backup accepted")
+    old.write_bytes(originals[active])
+    c.run(root, "setup-once")
+    check_tree()
+    assert gfx.read_bytes() == setup
+    for token in (b"Phys_CreateFluid", b"Phys_GetFluidByUid", b"Phys_AddParticle", b"fluid.uid"):
+        assert setup.count(token) == originals[gfx].count(token)
+    assert c.run(root, "check") == "setup-once"
+    assert setup.count(b"if (configure_fluid = 1)") == 2
+    assert setup.count(b"{") == setup.count(b"}") == originals[gfx].count(b"{") + 2
+    assert setup.count(b"configure_fluid = 1\r\n  _call Phys_CreateFluid") == 2
+    clean = setup
+    for sign, kind, marker in (("positive", b"Sparks", b"971"), ("negative", b"Sparks_Blue", b"972")):
+        preset = root / c.GFX / "Presets/Sparks" / (sign + "_effect_physx.cfg")
+        assert preset.read_bytes() == originals[preset].replace(b"obj_data26 = 0;", b"obj_data26 = " + marker + b";")
+        assert b"eminfo.particles = 1000;" in preset.read_bytes()
+        proc = b"virtual_procedure GFX_Fluid_" + kind + b".Init"
+        body = setup.split(proc)[1].split(b"virtual_procedure")[0]
+        assert body.index(b"Phys_AddParticle") < body.index(b'set_objectdata "gfx_params"') < body.index(b"if (configure_fluid = 1)") < body.index(b'set_objectdata "phys.fluid"')
+        # Strip only the new guard and marker logic. All original particle,
+        # lifetime, rendering and UID operations must survive byte for byte.
+        reverted = body.replace(b"float configure_fluid = 1;\r\nif (stack26 = " + marker + b") configure_fluid = 0\r\n", b"")
+        reverted = reverted.replace(b"  configure_fluid = 1\r\n", b"")
+        before, rest = reverted.split(b"  if (configure_fluid = 1)\r\n  {\r\n")
+        settings, after = rest.split(b"\r\n  }", 1)
+        assert b"fluid.stiffness" in settings and settings.endswith(b'set_objectdata "phys.fluid"')
+        clean = clean.replace(body, before + b"\r\n".join(line[2:] for line in settings.split(b"\r\n")) + after)
+    assert clean == originals[gfx]
+    # The CPU option adds only the short-lived marker around each new fluid.
+    # Unmarked impact sparks still use the original route.
+    (root / "Cryostasis.exe").write_bytes(b"fixture")
+    try:
+        c.run(root, "cpu-sparks")
+    except ValueError as error:
+        assert "game build" in str(error)
+    else:
+        raise AssertionError("Wrong game accepted")
+    with patch.object(c, "CPU_GAME", hashlib.sha256(b"fixture").hexdigest()):
+        c.run(root, "cpu-sparks")
+        c.run(root, "cpu-sparks")
+    check_tree()
+    assert c.run(root, "check") == "cpu-sparks"
+    tagged = gfx.read_bytes()
+    for tag, kind in ((971, "Sparks"), (972, "SparksBlue")):
+        on = f"  if (stack26 = {tag}) stack27 = {tag + 1000}\r\n".encode()
+        off = f"  if (stack26 = {tag}) stack27 = 0\r\n".encode()
+        call = f"  _call Phys_CreateFluid(fluid_type_{kind})\r\n  eminfo.userdata = result\r\n".encode()
+        assert tagged.count(on + call + off) == 1
+        tagged = tagged.replace(on, b"").replace(off, b"")
+    assert tagged == setup
+    c.run(root, "setup-once")
+    assert gfx.read_bytes() == setup
+    gfx.write_bytes(c.transform("fluids.gfx", originals[gfx], pool=False, legacy=True))
+    assert c.run(root, "check") == "legacy setup-once"
+    c.run(root, "restore")
+    check_tree()
+    assert all(path.read_bytes() == data for path, data in originals.items())
+    c.run(root, "install")
+    c.run(root, "install")
     modified = gfx.read_bytes()
+    check_tree()
+    assert c.run(root, "check") == "pooled"
     assert modified.count(b"Phys_AddParticle") == originals[gfx].count(b"Phys_AddParticle")
     assert modified.count(b"Phys_GetFluidByUid") == originals[gfx].count(b"Phys_GetFluidByUid") + 2
     assert modified.count(b"if (!configure_fluid) exit") == 2
@@ -31,7 +143,10 @@ with TemporaryDirectory() as tmp:
     else:
         raise AssertionError("Edited script not protected")
     gfx.write_bytes(modified)
+    c.run(root, "setup-once")
+    assert gfx.read_bytes() == setup
     c.run(root, "restore")
     c.run(root, "restore")
+    check_tree()
     assert all(path.read_bytes() == data for path, data in originals.items())
     print("Optional script tests passed")

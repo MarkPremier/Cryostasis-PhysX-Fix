@@ -16,4 +16,5 @@ cl /nologo /D_CRT_SECURE_NO_WARNINGS /O2 /W3 /MT tests.c /link kernel32.lib user
 if /i "%~1"=="compile-tests" exit /b 0
 rem The PhysX runtime needs the caller's PATH (it includes PhysX\Common).
 set "PATH=%CALLER_PATH%"
+.\tests.exe --sparks || exit /b 1
 .\tests.exe || exit /b 1
