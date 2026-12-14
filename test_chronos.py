@@ -5,6 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import hashlib
+import subprocess
+import sys
 import chronos as c
 
 source = Path(__file__).resolve().parent.parent
@@ -16,6 +18,8 @@ with TemporaryDirectory() as tmp:
         path.parent.mkdir(parents=True, exist_ok=True)
         installed = source / c.GFX / name
         backup = source / c.BACKUPS / (name + ".bak")
+        if not backup.exists():
+            backup = source / c.RC10_BACKUPS / c.GFX / name
         if not backup.exists():
             backup = installed.with_name(installed.name + ".pre-chronos.bak")
         originals[path] = (backup if backup.exists() else installed).read_bytes()
@@ -156,3 +160,42 @@ with TemporaryDirectory() as tmp:
     check_tree()
     assert all(path.read_bytes() == data for path, data in originals.items())
     print("Optional script tests passed")
+
+    if len(sys.argv) == 2:
+        # Start with a stock copy without the old Python backups.
+        exe = Path(sys.argv[1]).resolve()
+        with TemporaryDirectory() as fixture:
+            folder = Path(fixture)
+            files = {folder / p.relative_to(root): raw for p, raw in originals.items()}
+            for p, raw in files.items():
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(raw)
+            def install(expected):
+                status = subprocess.check_output([str(exe), "--test-tags"], cwd=folder, text=True)
+                assert status.strip() == f"Tag status {expected}", status
+                assert not list(folder.rglob("*.tmp"))
+            last = list(files)[-1]
+            last.write_bytes(files[last] + b"// edited")
+            install(0)
+            assert not (folder / c.RC10_BACKUPS).exists()
+            last.write_bytes(files[last])
+            # Windows denies replacement of this open script. Earlier edits roll back.
+            with last.open("rb"):
+                install(0)
+            assert all(p.read_bytes() == raw for p, raw in files.items())
+            backup = folder / c.RC10_BACKUPS / last.relative_to(folder)
+            backup.write_bytes(b"foreign")
+            install(0)
+            assert backup.read_bytes() == b"foreign"
+            backup.write_bytes(files[last])
+            install(2)
+            assert c.run(folder, "check") == "cpu-sparks"
+            for p, raw in files.items():
+                assert p.read_bytes() == c.transform(p.name, raw, pool=False, cpu=True)
+                assert (folder / c.RC10_BACKUPS / p.relative_to(folder)).read_bytes() == raw
+            install(1)
+            last.write_bytes(files[last])
+            install(2)
+            c.run(folder, "restore")
+            assert all(p.read_bytes() == raw for p, raw in files.items())
+            print("Automatic RC10 install, upgrade, rollback, recovery and restore passed")

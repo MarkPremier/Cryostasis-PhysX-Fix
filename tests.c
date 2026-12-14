@@ -926,6 +926,15 @@ int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    /* test_chronos.py invokes this inside a temporary fixture only. */
+    if (argc == 2 && !strcmp(argv[1], "--test-tags")) {
+        WCHAR path[MAX_PATH];
+        DWORD n=GetCurrentDirectoryW(MAX_PATH,path);
+        assert(n && n+2<MAX_PATH && GetFileAttributesW(L"Cryostasis.exe")==INVALID_FILE_ATTRIBUTES);
+        wcscat(path,L"\\");
+        printf("Tag status %d\n",InstallTags(path));
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--verify-game")) {
         WCHAR path[MAX_PATH];
         assert(MultiByteToWideChar(CP_ACP, 0, argv[2], -1, path, MAX_PATH));

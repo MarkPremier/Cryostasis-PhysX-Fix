@@ -1,76 +1,52 @@
 # Cryostasis PhysX Fix
 
-*Cryostasis* (2009) was one of NVIDIA's hardware PhysX showcase games: dripping
-water, sparks and ice effects on a frozen ship. Turn Advanced PhysX on, though, and
-sooner or later it crashes with this:
+**[Download RC10 for Windows](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/download/v1.3.1-rc10/Cryostasis-PhysX-Fix-v1.3.1-rc10.zip)** · [Release notes](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.1-rc10) · [Stable 1.3.0](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.0)
 
-> **Could not create fluid. Probably invalid fluid parameters.**
+Keep Advanced PhysX enabled in *Cryostasis* (2009). The fix handles the 16-fluid GPU limit
+behind the “Could not create fluid” crash in Beasts, Poison and Chronos. It also improves
+frame pacing and runs water and spark physics at 60 Hz.
 
-The usual advice is to turn PhysX off. This fix keeps it on. It's a single DLL you drop
-into the game folder, and it doesn't change any game files.
-
-**[Download 1.3.1 RC8](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.1-rc8)**
-(recommended, especially for the Chronos fight) ·
-[1.3.0 stable](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/latest)
-
-## What it fixes
-
-- **The crash.** It hits in three places:
-  - Chapter 13 "Beasts": the kitchen, after one of the Mental Echoes.
-  - Chapter 14 "Poison": when the glacier hits the starboard side.
-  - Chapter 17 "Chronos": whenever the boss fight runs long.
-
-  With the fix, a Chronos fight ran for 8 minutes with 77 fluid effects alive at once
-  and didn't crash.
-- **Choppy water and sparks.** The game moves its fluid effects only 25 times a second,
-  even at 60 fps. The fix runs them at 60.
-- **32 fps in the Chronos fight** (1.3.1). A Windows timer quirk was locking the game to
-  32 fps while the GPU sat mostly idle. The fight now runs at about 45–52 fps.
-- **Hitches in busy scenes.** The game re-sends every spark's full physics setup for
-  each particle it adds, some of it invalid. One invalid value alone arrived about 19,000
-  times in a few minutes, each going through PhysX's error handling. The fix drops what
-  PhysX would reject anyway and skips values that haven't changed. Physics behaves
-  exactly as before.
-- **Optional: Chronos sparks on the CPU** (1.3.1). In testing, the boss fight's sparks
-  occasionally reset the GPU driver. That hasn't happened once since they moved to the
-  CPU, and RC7 stops them from dragging the fight down to 16 fps.
+> [!IMPORTANT]
+> **RC10 requires a compatible Large Address Aware (4 GB) Cryostasis.exe on 64-bit Windows.**
+> The 4 GB patch is separate. The DLL leaves your executable unchanged and warns if the
+> game only has 2 GB of address space. The original Steam executable refused to start
+> after a direct LAA flag edit in testing. Keep a backup of your executable.
 
 ## Install
 
-You need an NVIDIA GPU, the **NVIDIA PhysX System Software (legacy)**, and Advanced
-PhysX on (`@p.hardware 1` in `config.cfg`).
+1. Close the game. Drag **`PhysXLoader.dll`** from the release ZIP into the folder
+   containing `Cryostasis.exe`. Replace an older version of this fix. Back up any other
+   DLL with that name first.
+2. Start the game normally. If you see **Setup complete**, close and reopen it once.
 
-1. Close the game and download the zip from the release page.
-2. Put `PhysXLoader.dll` in the game folder, next to `Cryostasis.exe`. On Steam that's
-   `...\steamapps\common\Cryostasis\`.
-3. Play.
+Use an NVIDIA GPU with the legacy NVIDIA PhysX runtime, **Shader Model 4 (DirectX 10)**,
+**Advanced PhysX** and **fluids** enabled. Shader Models 2 and 3 skip the Chronos spark
+drawing routines. No Python, launcher or commands are needed.
 
-To uninstall, delete the DLL. If you used the spark tool below, run its `restore`
-command first.
+On the verified 4 GB game build, RC10 automatically tags three original effect scripts
+and backs them up under `PhysXFluidFix-backups\RC10\Data`. It recognises existing
+`cpu-sparks` tags from earlier releases. Unknown scripts are left alone. Other
+executables may still get the basic fluid fix, but automatic setup and hybrid sparks
+require the [verified build](docs/TECHNICAL.md#rc10-hybrid-sparks).
 
-### Optional: Chronos sparks on the CPU
+**Uninstall** by closing the game, removing this version of `PhysXLoader.dll` and
+copying the backed-up `Data` folder back into the game folder. Merge the folders and
+replace only the three scripts. If you previously used the Python tool, keep your
+older backups and follow the [legacy restore instructions](docs/TECHNICAL.md#using-the-script-tool).
 
-Every hit on Chronos throws two bursts of 1,000 sparks. On the GPU, enough of them at
-once could reset the driver. A small Python script (3.9 or newer) tags the two spark effects so the
-DLL can send them to the CPU instead. Everything else stays on the GPU, and the sparks
-look the same.
+## What changes in Chronos
 
-Extract the `PhysXFluidFix` folder from the zip into the game folder. Then, with the game
-closed, run these from the game folder:
+RC10 tries the GPU first for each spark colour. Two bursts that start together can
+run on the GPU together. If an earlier GPU burst is still active, a later burst goes
+to the CPU. The game still draws both through DirectX 10. The fix preserves the
+requested particle counts and reuses effects only after simulation and rendering
+have finished with them.
 
-```
-python PhysXFluidFix/chronos.py cpu-sparks   # back up three scripts and tag the sparks
-python PhysXFluidFix/chronos.py check        # confirm: "Mode: cpu-sparks"
-python PhysXFluidFix/chronos.py restore      # undo
-```
-
-From RC8, the DLL checks the game's code once it's running, so this should work with the
-Steam and retail 1.1 versions too. It recognised the Steam version in testing. Check `PhysXFluidFix.log` after a Chronos
-fight: `Chronos positive spark: CPU` means it's working, and `game code not recognised`
-means your version is different and the sparks stayed on the GPU. The script checks the
-three game scripts before changing anything and refuses if they aren't the originals. It
-keeps its backups in `PhysXFluidFix-backups`. Leave them there, because the game would
-load backup copies left inside `Data`.
+In one fight with this routing, **78 of 99 bursts** ran on the GPU and 21 on the CPU.
+All 99 reached the draw lists and expired. The fight averaged about 51 fps, with
+no GPU timeout. This is a release candidate. The intermittent freeze may still occur.
+If effects freeze, exit and restart the game. Set `CRYO_PHYSX_GPU_SPARKS=0` before
+launch to keep tagged Chronos sparks on the CPU.
 
 ## How it works
 
@@ -87,7 +63,7 @@ reads that as "invalid fluid parameters" and quits. Busy rooms go over the limit
 Chronos fight keeps making more effects the longer it runs.
 
 The fix watches how many fluids are on the GPU. When all 16 slots are taken, it creates
-the 17th on the CPU with the same settings, the same particle count and the same timing.
+the 17th on the CPU with the original particle count and a two-step catch-up limit.
 Nothing is removed or scaled down, and freed GPU slots get used again straight away.
 
 **Why not a second GPU set of 16?** PhysX can do that, but its GPU path shares two
@@ -138,12 +114,13 @@ testing and troubleshooting. You can set one with a Steam launch option such as
 | `CRYO_PHYSX_TIMER` | 60 | Frame limit in fps (`30`–`240`) with the 1 ms timer. `0` turns both off. |
 | `CRYO_PHYSX_STEP` | 60 | Fluid update rate in Hz (`30`–`240`). `0` keeps the game's choppy 25. |
 | `CRYO_PHYSX_CPU_ITER` | 2 | Most physics steps per frame for CPU fluids (`1`–`8`). `0` uses the GPU fluids' 3, as before RC7. |
+| `CRYO_PHYSX_GPU_SPARKS` | 1 | Use hybrid Chronos sparks on the verified 4 GB build. Set to `0` for CPU sparks. |
 | `CRYO_PHYSX_RECYCLE` | 1 | Reuse spark effects once they've faded, instead of creating new ones. `0` turns it off. |
 | `CRYO_PHYSX_COMPARE` | 1 | Skip settings that don't change anything. `0` sends them all to PhysX. |
 | `CRYO_PHYSX_PREDICT` | 1 | Go straight to the CPU when the GPU is full. `0` tries the GPU first every time. |
 | `CRYO_PHYSX_MULTIGPU` | 0 | Experimental: up to `3` extra GPU sets of 16 before the CPU. Crashes in long Chronos fights. |
 | `CRYO_PHYSX_GPUHEAP` | 128 | Size of PhysX's GPU memory pools in MB (`64`–`512`). Raised to 256 for `MULTIGPU` on a 4 GB address space. |
-| `CRYO_PHYSX_SPARK_DIAG` | 1 | Track the CPU sparks. `0` also turns off reuse. |
+| `CRYO_PHYSX_SPARK_DIAG` | 1 | Track tagged sparks. `0` also turns off reuse. |
 | `CRYO_PHYSX_SPARK_COST` | 1 | Record per-frame spark timings for the profiler. |
 | `CRYO_PHYSX_PROFILE` | 0 | `1` writes much more detail to the log. |
 
@@ -175,8 +152,8 @@ and the spark reuse checks are covered in [docs/TECHNICAL.md](docs/TECHNICAL.md)
 Install Visual Studio with the C++ x86 tools, then run `build.cmd`. That builds the
 32-bit `PhysXLoader.dll`. `build.cmd test` also runs the test suite against your
 installed PhysX, covering every patched setting, 16 GPU fluids plus overflow, slot reuse,
-the spark routing and the frame limiter. `python test_chronos.py` tests the spark script
-on a temporary copy of the game scripts.
+the spark routing and the frame limiter. With the source folder inside the game folder,
+run `python test_chronos.py tests.exe` to test automatic installation on temporary copies.
 
 ## Notes
 

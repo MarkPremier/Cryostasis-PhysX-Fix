@@ -220,7 +220,41 @@ Steam exe with the large-address flag set (`Application load error
 neither run lasted long enough to create a spark. See
 [PCGamingWiki's Cryostasis page](https://www.pcgamingwiki.com/wiki/Cryostasis) for the game's other known issues and fixes.
 
-## Optional Chronos spark experiments
+## RC10 hybrid sparks
+
+RC10 defaults to hybrid simulation on the tested Large Address Aware game build
+with SHA-256 `cfb8a6115777d84d1775e7d9b4805d7e42cd9afb67c5e6a5ad1e6343fd8dbe65`.
+It checks the runtime and game layout before installing script changes. The DLL
+checks exact original and target hashes, stages edits outside the game script
+tree and preserves originals in `PhysXFluidFix-backups/RC10/Data`. Restart once
+after initial setup to reload any scripts the engine already read. No files
+need changing when all three scripts already have the earlier `cpu-sparks` tags.
+
+The GPU path requires the verified executable, DirectX 10 with Shader Model 4,
+spark tracking and reuse, the default timer and step settings, and a working
+pool gauge. It admits at most one GPU slot per colour and checks a budget of five
+total GPU fluids at admission. An older GPU burst must be confirmed empty before
+a new GPU group starts. This applies to both new allocations and reused slots.
+Two colours requested in one simulation update can still use the GPU together.
+The shared GPU compartment uses up to two 60 Hz steps once the GPU path is active.
+Use `CRYO_PHYSX_GPU_SPARKS=0` to select the CPU path for tagged bursts.
+
+In an earlier trial, a 2.32 s GPU timeout coincided with the older of two staggered
+GPU bursts draining. The new check redirected two such overlaps during a clean
+99-burst test. This observation does not establish the cause of every timeout.
+A failed fetch or a wait of at least 100 ms after GPU spark activation stops
+further GPU spark admissions for that scene. Restart the game if effects freeze.
+
+Look for `RC10 hybrid sparks active`, the per-burst CPU or GPU lines and the final
+`RC10 Chronos GPU bursts` counts. The cost trace flags 64 and 128 mark active
+positive and negative GPU sparks respectively. The legacy mode name `cpu-sparks`
+describes the script tags. The DLL chooses the processor.
+
+For an isolated test with the installed PhysX runtime, run `python gpu_trials.py`
+from the source folder. It uses synthetic contacts and render clearance, including
+a staggered regression with 152 updates between impacts. It never launches the game.
+
+## Earlier Chronos spark experiments
 
 Each Chronos collision requests two bursts of 1,000 sparks. Their initialisers
 write the whole fluid configuration for each particle. The optional Python 3.9+
@@ -266,7 +300,7 @@ After seeing particles, the observer requires three empty readings from
 distinct completed simulation calls with substeps. At the next request it
 checks the old fluid's identity, cached count and pending queue in the
 verified game layout. It immediately reserves each selected slot, even
-when multiple requests arrive in one frame. The first 128 CPU bursts
+when multiple requests arrive in one frame. The first 128 tagged bursts
 per scene are tracked. Additional bursts receive independent fluids.
 
 The proxy checks the local executable's spark draw lists and emitter registry.
@@ -338,7 +372,9 @@ collision contacts or isolates the cost of a specific collision.
 
 ### Using the script tool
 
-This edits three game scripts, so it's separate from the DLL and off unless you install it:
+RC10 installs the tags automatically. For a legacy installation, remove the DLL before
+restoring scripts so the next launch leaves them untouched. Run the following commands
+from the folder containing the original tool, with the game closed.
 
 ```
 python chronos.py check      # verify originals or backups and report the active mode

@@ -5,3 +5,6 @@
 *.log
 *.zip
 tests.exe
+spark_bench.exe
+gpu_study.exe
+bench-results/

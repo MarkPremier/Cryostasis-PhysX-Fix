@@ -9,6 +9,7 @@ GFX = Path("Data/Scripts/emitters/emgfx")
 # Cryostasis parses files in the script tree even if they end in .bak.
 # Keep originals and temporary script copies outside Data and the source repo.
 BACKUPS = Path("PhysXFluidFix-backups/chronos")
+RC10_BACKUPS = Path("PhysXFluidFix-backups/RC10")
 CPU_GAME = "cfb8a6115777d84d1775e7d9b4805d7e42cd9afb67c5e6a5ad1e6343fd8dbe65"
 FILES = {
     "fluids.gfx": "2c38788d840ada824927a0dafd435a177591d1543a7baacc808a0b95591ff075",
@@ -107,7 +108,9 @@ def run(root, action):
         backup = staging / (name + ".bak")
         legacy = path.with_name(path.name + ".pre-chronos.bak")
         current = path.read_bytes()
-        original = backup.read_bytes() if backup.exists() else current
+        automatic = root / RC10_BACKUPS / GFX / name
+        original = (backup.read_bytes() if backup.exists() else
+                    automatic.read_bytes() if automatic.exists() else current)
         if legacy.exists():
             old = legacy.read_bytes()
             if legacy.is_symlink() or hashlib.sha256(old).hexdigest() != expected:
@@ -160,6 +163,8 @@ def run(root, action):
             if backup.read_bytes() != original:
                 raise IOError(f"Backup verification failed: {backup}")
     changed = []
+    if action == "restore" and any(current != target for _, _, current, _, target in plans):
+        staging.mkdir(parents=True, exist_ok=True)
     try:
         for path, _, current, _, target in plans:
             if current != target:

@@ -1,0 +1,27 @@
+CRYOSTASIS PHYSX FIX 1.3.1 RC10
+
+REQUIRED BEFORE PLAYING
+Use a compatible Large Address Aware (4 GB) Cryostasis.exe on 64-bit Windows.
+The 4 GB patch is separate. This fix leaves your executable unchanged.
+The stock Steam executable refused to start after a direct flag edit in testing.
+Keep an original backup. Use an NVIDIA GPU and the legacy NVIDIA PhysX runtime.
+
+INSTALL
+Close the game. Drag PhysXLoader.dll next to Cryostasis.exe.
+Replace an older version of this fix. Back up any unrelated DLL first.
+Start the game normally. If setup reports success, restart the game once.
+Enable Shader Model 4 (DirectX 10), Advanced PhysX and fluids.
+No launcher, Python or commands are needed.
+
+RC10 checks the game build and three Chronos scripts before updating them.
+It keeps original scripts outside Data. Previously tagged scripts can stay in place.
+Check PhysXFluidFix.log for "RC10 hybrid sparks active".
+
+REMOVE
+Close the game and remove this PhysXLoader.dll. If the automatic setup created
+PhysXFluidFix-backups\RC10\Data, copy that Data folder back into the game
+folder, merging and replacing the three scripts. Keep other mods backed up.
+For older Python installations, use the earlier tool's restore command after
+removing the DLL.
+
+https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.1-rc10

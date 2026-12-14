@@ -1,9 +1,11 @@
 # Read the engine's accumulated performance counters once per second.
 # No DLL installation, game launch, config edits or timer requests.
 [CmdletBinding()]
-param([switch]$SelfTest, [switch]$Chronos, [ValidateRange(1, 7200)][int]$Seconds = 1200,
+param([switch]$SelfTest, [switch]$Chronos, [switch]$CheckRC9, [switch]$CheckRC10, [ValidateRange(1, 7200)][int]$Seconds = 1200,
       [ValidateRange(0, 86400)][int]$WaitSeconds = 0)
 $ErrorActionPreference = 'Stop'
+if ($CheckRC9 -and !($SelfTest -and $Chronos)) { throw 'CheckRC9 is only for the offline Chronos self-test.' }
+if ($CheckRC10 -and !($SelfTest -and $Chronos -and !$CheckRC9)) { throw 'CheckRC10 requires the offline Chronos self-test alone.' }
 $game = Join-Path (Split-Path -Parent $PSScriptRoot) 'Cryostasis.exe'
 $expected = 'CFB8A6115777D84D1775E7D9B4805D7E42CD9AFB67C5E6A5AD1E6343FD8DBE65'
 if ((Get-FileHash -LiteralPath $game -Algorithm SHA256).Hash -ne $expected) {
@@ -11,6 +13,8 @@ if ((Get-FileHash -LiteralPath $game -Algorithm SHA256).Hash -ne $expected) {
 }
 if ($Chronos) {
     $proxy = Join-Path (Split-Path -Parent $game) 'PhysXLoader.dll'
+    if ($CheckRC9) { $proxy = Join-Path $PSScriptRoot 'PhysXLoader-1.3.1-rc9-fx.dll' }
+    if ($CheckRC10) { $proxy = Join-Path $PSScriptRoot 'PhysXLoader-1.3.1-rc10.dll' }
     $verifiedProxies = @{
         'E1F267EA6AAB43CB01109445AEB17A971185316EA2E4B842F38DA5C256C0432E' = '1.3.0'
         '6AA3CA7826E981BB566FB91BC7664088ADB6AAFBF066BB42F0B7FBBA72B9772F' = '1.3.1-cap60'
@@ -23,6 +27,10 @@ if ($Chronos) {
         '9776F031B9649BD14F17D9DEA361C416CA56BFAB62988FD53FB8FBF6D4B08151' = '1.3.1-rc6'
         '96F6AEE292C40A28FD95E0591A34FA507BB02CB942FE8C04FF0258A5FC1EFF52' = '1.3.1-rc7'
         'CD5826F7864A4A5AED29872D7443A2496B8F71EEF7E549902B2906B93B6D567C' = '1.3.1-rc8'
+        'BE979244E9541D7881CA66577060F12D84E2FF61FB97D0B321BD7FF974E506CE' = '1.3.1-rc9'
+        '396E2E9CDD87C91080AC43AA668566B6F144BC3CC29C87E7054EB8A15AF44EFE' = '1.3.1-rc9-fx'
+        'E315841D1468E06C13D7093BAF23B8606624D6602292ED6D14ACC592E37F3E2C' = '1.3.1-rc10-trial'
+        'FFA0DC8653CD74BC7D9328D6D223168BD11EE04D9FE586E12A8570323001B92D' = '1.3.1-rc10'
     }
     $proxyHash = (Get-FileHash -LiteralPath $proxy -Algorithm SHA256).Hash
     if (!$verifiedProxies.ContainsKey($proxyHash)) {
@@ -32,6 +40,10 @@ if ($Chronos) {
     $dataRva = switch ($verifiedProxies[$proxyHash]) {
         '1.3.1-rc7' { 0x23000 }
         '1.3.1-rc8' { 0x24000 }
+        '1.3.1-rc9' { 0x24000 }
+        '1.3.1-rc9-fx' { 0x24000 }
+        '1.3.1-rc10-trial' { 0x24000 }
+        '1.3.1-rc10' { 0x28000 }
         '1.3.1-rc6' { 0x23000 }
         '1.3.1-rc5' { 0x23000 }
         '1.3.1-rc4' { 0x22000 }
@@ -42,7 +54,7 @@ if ($Chronos) {
         default { 0x1f000 }
     }
     $sparkCounters = $dataRva -ge 0x20000
-    $costTrace = $verifiedProxies[$proxyHash] -in '1.3.1-rc6', '1.3.1-rc7', '1.3.1-rc8'
+    $costTrace = $verifiedProxies[$proxyHash] -in '1.3.1-rc6', '1.3.1-rc7', '1.3.1-rc8', '1.3.1-rc9', '1.3.1-rc9-fx', '1.3.1-rc10-trial', '1.3.1-rc10'
 }
 
 # This fixed-base build increments its frame counter at 0x51a864. The
@@ -89,7 +101,13 @@ public static class CryostasisTimers {
     public static byte[] Snapshot(SafeProcessHandle game) {
         return Read(game, 0x0877c524, 0x178);
     }
-    // RC6 only. The game publishes complete rows in a 64-entry scene buffer.
+    // The engine can fall back to DirectX 9 after reading a Shader Model 4 config.
+    public static string Renderer(SafeProcessHandle game) {
+        byte[] mode = Read(game, 0x006d972c, 8);
+        return String.Format("DirectX {0}, Shader Model {1}",
+            BitConverter.ToUInt32(mode, 0), BitConverter.ToUInt32(mode, 4));
+    }
+    // RC6 onward. The game publishes complete rows in a 64-entry scene buffer.
     // Keep the last sequence per scene and recheck the scene after each copy.
     public class Costs {
         const int capacity = 64, bytes = 80;
@@ -296,6 +314,7 @@ try {
             Write-Host "Recording to $file"
             $clock = [Diagnostics.Stopwatch]::StartNew()
             $count = 0
+            $lastRenderer = ''
             while (!$target.HasExited -and $clock.Elapsed.TotalSeconds -lt $Seconds) {
                 try { $sample = [CryostasisTimers]::ChronosSample($handle,$mod.BaseAddress,$sparkCounters,$dataRva) }
                 catch { if ($target.WaitForExit(1000)) { break }; throw }
@@ -304,6 +323,13 @@ try {
                     $costWriter.Write($reader.Poll($handle,$mod.BaseAddress,$dataRva,$clock.ElapsedMilliseconds))
                 }
                 if ((++$count % 20) -eq 0) {
+                    try {
+                        $renderer = [CryostasisTimers]::Renderer($handle)
+                        if ($renderer -ne $lastRenderer) {
+                            Write-Host "Renderer at $($clock.ElapsedMilliseconds) ms: $renderer"
+                            $lastRenderer = $renderer
+                        }
+                    } catch [System.ComponentModel.Win32Exception] { } # closing scene or game
                     $writer.Flush()
                     if ($costWriter) { $costWriter.Flush() }
                 }
