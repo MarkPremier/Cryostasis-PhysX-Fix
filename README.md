@@ -9,7 +9,7 @@ sooner or later it crashes with this:
 The usual advice is to turn PhysX off. This fix keeps it on. It's a single DLL you drop
 into the game folder, and it doesn't change any game files.
 
-**[Download 1.3.1 RC7](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.1-rc7)**
+**[Download 1.3.1 RC8](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.1-rc8)**
 (recommended, especially for the Chronos fight) ·
 [1.3.0 stable](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/latest)
 
