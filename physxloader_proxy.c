@@ -131,7 +131,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.1-rc6) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.1-rc7) ----");
 }
 
 static void LogLine(const char *msg)
@@ -1172,14 +1172,45 @@ static void Track(SceneState *s, void *fluid, void *comp)
     s->gpu[i].comp = comp;
 }
 
-/* Copy a compartment's timing to a compartment the fix created. */
-static void CopyTiming(void *from, void *to)
+/* CPU fluid compartment step limit. The 60 Hz rescale turns the game's 0.04 s x1
+ * fluid step into 1/60 s x3, while the game limits its scene to 2 steps per call.
+ * In rc6's Chronos trace every fetch of 25 ms or more (53 of 53) was a 3-step
+ * update with four CPU spark bursts live: once a frame passed 33 ms, the CPU
+ * sparks needed a third step, which took 30-57 ms, so the next frame was long
+ * too. That held for 53 updates (~3 s at ~16 fps) until particles expired.
+ * Two steps match the scene, so frames up to 33.3 ms are stepped exactly as
+ * before; in slower frames the sparks lose time with the rest of the scene.
+ * CRYO_PHYSX_CPU_ITER: unset = 2, 1-8 = that limit, 0 = copy unchanged (rc6). */
+static unsigned g_cpuIter = 2;
+
+static unsigned CpuIterSetting(void)
+{
+    char value[4];
+    DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_CPU_ITER", value, sizeof(value));
+    unsigned v;
+    if (!n || n >= sizeof(value)) return 2;
+    v = (unsigned)atoi(value);
+    if (n == 1 && *value == '0') return 0;
+    return v >= 1 && v <= 8 ? v : 2;
+}
+
+/* Copy a compartment's timing to a compartment the fix created. A nonzero
+ * maxIter limits fixed-step substeps per simulate call. */
+static void CopyTiming(void *from, void *to, unsigned maxIter)
 {
     float step = 0.04f;
-    unsigned iter = 1, method = NX_TIMESTEP_INHERIT, sub;
+    unsigned iter = 1, method = NX_TIMESTEP_INHERIT, sub, copied;
     if (from && Matches(from, VT_COMPARTMENT_GETTIMING, 0x1516c0, NULL))
         ((PFN_GetTiming)*Slot(from, VT_COMPARTMENT_GETTIMING))(from, NULL, &step, &iter, &method, &sub);
+    copied = iter;
+    if (maxIter && method == NX_TIMESTEP_FIXED && iter > maxIter) iter = maxIter;
     ((PFN_SetTiming)*Slot(to, VT_COMPARTMENT_SETTIMING))(to, NULL, step, iter, method);
+    if (iter != copied) {
+        char msg[160];
+        sprintf_s(msg, sizeof(msg), "CPU fluid compartment %p: step %.4f s, maxIter %u (game compartment %u)",
+                  to, step, iter, copied);
+        LogLine(msg);
+    }
 }
 
 /* Our compartments, made with the original createCompartment (not the hook). */
@@ -1256,7 +1287,7 @@ static void *TryExtraGPU(SceneState *s, const void *desc, void *game)
         if (!s->extra[i] && (s->prepared || !MakeExtra(s, i, "mid-level"))) return NULL;
         if (g_predict && CountIn(s, s->extra[i]) >= GPU_LIMIT) continue;
         if (!s->extraTimed[i]) {
-            CopyTiming(game, s->extra[i]);
+            CopyTiming(game, s->extra[i], 0);
             s->extraTimed[i] = TRUE;
         }
         memcpy(copy, desc, sizeof(copy));
@@ -1278,9 +1309,9 @@ static void *TryCPU(SceneState *s, const void *desc)
     unsigned copy[FLUIDDESC_SIZE / 4];
     if (!s->cpu && !(s->cpu = NewCompartment(s, NX_DC_CPU))) return NULL;
     if (!s->cpuTimed) {
-        /* Step CPU fluids exactly like the GPU compartment they overflow from
-         * (by default both inherit the scene's timing). */
-        CopyTiming((void *)((const unsigned *)desc)[FLUIDDESC_COMPARTMENT / 4], s->cpu);
+        /* Step CPU fluids like the GPU compartment they overflow from, with at
+         * most g_cpuIter steps per call (see CpuIterSetting). */
+        CopyTiming((void *)((const unsigned *)desc)[FLUIDDESC_COMPARTMENT / 4], s->cpu, g_cpuIter);
         s->cpuTimed = TRUE;
     }
     memcpy(copy, desc, sizeof(copy));
@@ -2043,6 +2074,7 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
      * extra compartment only gained a few fps at the busiest moments. */
     g_multiGpu = MultiGpuSetting();
     g_capHz = TimerSetting();
+    g_cpuIter = CpuIterSetting();
     g_sparkLayout = !g_multiGpu && SparkLayoutSupported();
     g_recycle = g_sparkLayout && Enabled("CRYO_PHYSX_RECYCLE", TRUE) && VerifiedGame();
     LogLine(g_sparkLayout ? "Chronos CPU routing ready for tagged sparks" :
@@ -2064,10 +2096,10 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     ok = Patch(sdk, VT_SDK_RELEASESCENE, 0x12f080, Hook_ReleaseScene, (void **)&g_origReleaseScene) &&
          Patch(sdk, VT_SDK_CREATESCENE, 0x130810, Hook_CreateScene, (void **)&g_origCreateScene);
     ReleaseSRWLockExclusive(&g_lock);
-    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d multigpu=%d profile=%d step=%u%s timer=%u address space %u MB, "
+    sprintf_s(msg, sizeof(msg), "PhysX 2.7.3.57 hooks=%d compare=%d predict=%d multigpu=%d profile=%d step=%u%s timer=%u cpuIter=%u address space %u MB, "
               "GPU pools %u MB%s%s",
               ok, g_compare, g_predict, g_multiGpu, g_profile, g_stepHz,
-              !g_stepHz ? " (game timing)" : g_stepScene ? " (scene+fluids)" : " (fluids)", g_capHz,
+              !g_stepHz ? " (game timing)" : g_stepScene ? " (scene+fluids)" : " (fluids)", g_capHz, g_cpuIter,
               (unsigned)((AddressLimit() >> 20) + 1), g_poolSize >> 20,
               g_gpuHeapMb ? " (enlarged)" : "", pool ? ", gauge on" : ", no gauge");
     LogLine(msg);

@@ -1,9 +1,9 @@
-# Cryostasis PhysX Fix 1.3.1 RC6
+# Cryostasis PhysX Fix 1.3.1 RC7
 
 This release candidate adds 60 Hz frame pacing and optional CPU sparks
-with guarded recycling for Chronos. The [stable release](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/latest)
-remains available. Slow frames and intermittent loss of effects are still
-under investigation.
+with guarded recycling for Chronos. RC7 also stops overlapping CPU spark
+bursts from holding the fight near 16 fps. The [stable release](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/latest)
+remains available. Intermittent loss of effects is still under investigation.
 
 Fixes the **"Could not create fluid. Probably invalid fluid parameters."** crash in
 *Cryostasis* while keeping GPU PhysX and Advanced PhysX effects enabled, and removes the
@@ -101,8 +101,8 @@ are modified.
 
 ## Install
 
-1. Close Cryostasis and download `Cryostasis-PhysX-Fix-v1.3.1-rc6.zip` from the
-   [RC6 release](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.1-rc6).
+1. Close Cryostasis and download `Cryostasis-PhysX-Fix-v1.3.1-rc7.zip` from the
+   [RC7 release](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.1-rc7).
 2. Extract `PhysXLoader.dll` into the game folder, next to `Cryostasis.exe`. For Steam
    that is `...\steamapps\common\Cryostasis\`.
 3. Start the game for the default fixes. The default install leaves game scripts unchanged.
@@ -228,6 +228,29 @@ least 25 ms, split at the first CPU fallback. The 25 ms group is included
 in the 8 ms count. The split records when stalls happened. It cannot
 identify which device caused them.
 
+### CPU spark step limit (RC7)
+
+RC6's per-update trace of a Chronos run showed one cause for every long
+physics wait. All 53 waits of 25 ms or more happened when four CPU spark
+bursts were live and the CPU sparks took three 60 Hz steps in one update.
+Those updates took 30-57 ms. A frame longer than 33 ms needs a third step,
+and the third step made the next frame long too. The fight stayed near
+16 fps for about three seconds until enough particles expired. The game
+itself limits its scene to two steps per update.
+
+From RC7, CPU fluids take at most two steps per update, the same as the
+scene. Updates up to 33.3 ms are stepped exactly as before. In slower
+frames the sparks lose time together with the rest of the scene instead
+of falling further behind. GPU fluids keep three steps. The log's startup
+line shows `cpuIter=2`, and a line `CPU fluid compartment ... maxIter 2
+(game compartment 3)` appears when the first CPU fluid is created.
+`CRYO_PHYSX_CPU_ITER=0` restores RC6's behaviour.
+
+In a 10-minute Chronos test with 102 bursts and four bursts often live
+together, the worst second rose from 15 fps (RC6) to 27 fps. No frame took
+50 ms or longer (RC6: 46), and the longest physics wait fell from 57 ms
+to 25 ms. Average frame rate while sparks were live was about 49 fps.
+
 ### Options (environment variables, for testing)
 
 | Variable | Default | Effect |
@@ -240,6 +263,7 @@ identify which device caused them.
 | `CRYO_PHYSX_SPARK_DIAG` | 1 | Observe tagged CPU spark lifetimes and draw lists. Setting `0` disables both tracking and recycling while keeping CPU routing. |
 | `CRYO_PHYSX_RECYCLE` | 1 in RC5 and RC6 | Try guarded reuse for the two verified CPU spark presets. Set to `0` before launch for independent allocations with tracking. |
 | `CRYO_PHYSX_SPARK_COST` | 1 in RC6 | Record per-call timings after the first tracked CPU spark. Set to `0` to disable the new measurements while keeping RC5 recycling. Requires spark diagnostics. |
+| `CRYO_PHYSX_CPU_ITER` | 2 | Most 60 Hz steps per update for CPU fluids (`1`–`8`). `0` copies the GPU fluids' limit of 3, as in RC6. |
 | `CRYO_PHYSX_TIMER` | 60 | Frame pacing: 1 ms Windows timer and a cap on simulate calls in Hz (`30`–`240`). `0` keeps Windows' 15.6 ms timer (Chronos drops to 32 fps). |
 | `CRYO_PHYSX_STEP` | fluids at 60 | `0` keeps the game's own fluid timing (25 Hz). A rate in Hz (30–240) uses that rate for fluids and also splits any coarser scene step. |
 

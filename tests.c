@@ -142,6 +142,30 @@ static void Overflow(void *scene, unsigned *fd)
         ((PFN_SetTiming)*Slot(comp, VT_COMPARTMENT_SETTIMING))(comp, NULL, 0.04f, 1, NX_TIMESTEP_FIXED);
         Timing(comp, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
         puts("Passed: the game's 0.04 s fluid step becomes 1/60 s by default");
+        {
+            /* rc7: CPU fluids copy that 1/60 s step with at most two steps per call.
+             * Any compartment the fix made will do; restore its timing afterwards. */
+            void *mine = comps[n - 1];
+            CopyTiming(comp, mine, 2);
+            Timing(mine, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 2, NX_TIMESTEP_FIXED);
+            CopyTiming(comp, mine, 0);
+            Timing(mine, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
+            CopyTiming(comp, mine, 4);
+            Timing(mine, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
+            CopyTiming(comp, mine, g_cpuIter);
+            Timing(mine, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 2, NX_TIMESTEP_FIXED);
+            ((PFN_SetTiming)*Slot(mine, VT_COMPARTMENT_SETTIMING))(mine, NULL, 0.01f, 2, NX_TIMESTEP_FIXED);
+            SetEnvironmentVariableA("CRYO_PHYSX_CPU_ITER", NULL);
+            assert(CpuIterSetting() == 2);
+            SetEnvironmentVariableA("CRYO_PHYSX_CPU_ITER", "0");
+            assert(CpuIterSetting() == 0);
+            SetEnvironmentVariableA("CRYO_PHYSX_CPU_ITER", "3");
+            assert(CpuIterSetting() == 3);
+            SetEnvironmentVariableA("CRYO_PHYSX_CPU_ITER", "9");
+            assert(CpuIterSetting() == 2);
+            SetEnvironmentVariableA("CRYO_PHYSX_CPU_ITER", NULL);
+            puts("Passed: CPU fluids take at most two 60 Hz steps per call by default");
+        }
     }
     {
         /* 11 s of 60 Hz frames with 64 GPU + 6 CPU fluids live: one timeline line. */
@@ -792,7 +816,8 @@ static void SparkTest(void)
         ((void (__cdecl *)(void *))g_fn[9])(again);
         puts("Passed: active scene keeps pacing after SDK timer setting changes to zero");
     }
-    Timing(s->cpu, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 3, NX_TIMESTEP_FIXED);
+    /* The game compartment's 1/60 s x3, limited to two CPU steps per call (rc7). */
+    Timing(s->cpu, VT_COMPARTMENT_GETTIMING, 1 / 60.0f, 2, NX_TIMESTEP_FIXED);
     for (i = 0; i < 120; ++i) {
         ((PFN_Simulate)*Slot(scene, VT_SCENE_SIMULATE))(scene, NULL, 1 / 60.0f);
         assert(((PFN_FetchResults)*Slot(scene, VT_SCENE_FETCHRESULTS))(scene, NULL, 1, TRUE, NULL));

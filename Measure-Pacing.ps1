@@ -21,6 +21,7 @@ if ($Chronos) {
         '302E2EDA13404E4EB1CF22C3FC2DAD4FB9E285EA894A679A5F2A464A00EF5524' = '1.3.1-rc4'
         '6A0048C12259465C5961BCEBF80BEDD81655A309478918F9BF35D0B0512A4FBC' = '1.3.1-rc5'
         '9776F031B9649BD14F17D9DEA361C416CA56BFAB62988FD53FB8FBF6D4B08151' = '1.3.1-rc6'
+        '96F6AEE292C40A28FD95E0591A34FA507BB02CB942FE8C04FF0258A5FC1EFF52' = '1.3.1-rc7'
     }
     $proxyHash = (Get-FileHash -LiteralPath $proxy -Algorithm SHA256).Hash
     if (!$verifiedProxies.ContainsKey($proxyHash)) {
@@ -28,6 +29,7 @@ if ($Chronos) {
     }
     Write-Host "Verified Chronos counter layout for $($verifiedProxies[$proxyHash])."
     $dataRva = switch ($verifiedProxies[$proxyHash]) {
+        '1.3.1-rc7' { 0x23000 }
         '1.3.1-rc6' { 0x23000 }
         '1.3.1-rc5' { 0x23000 }
         '1.3.1-rc4' { 0x22000 }
@@ -38,7 +40,7 @@ if ($Chronos) {
         default { 0x1f000 }
     }
     $sparkCounters = $dataRva -ge 0x20000
-    $costTrace = $verifiedProxies[$proxyHash] -eq '1.3.1-rc6'
+    $costTrace = $verifiedProxies[$proxyHash] -in '1.3.1-rc6', '1.3.1-rc7'
 }
 
 # This fixed-base build increments its frame counter at 0x51a864. The
