@@ -131,7 +131,7 @@ static void StartLog(void)
     }
     g_log = CreateFileA(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                         NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    LogLine("---- game started (Cryostasis PhysX Fix 1.3.1-rc7) ----");
+    LogLine("---- game started (Cryostasis PhysX Fix 1.3.1-rc8) ----");
 }
 
 static void LogLine(const char *msg)
@@ -1322,17 +1322,32 @@ static void *TryCPU(SceneState *s, const void *desc)
 
 /* The engine uses spark types 2 and 5 elsewhere too. Only the two marked
  * presets signal a CPU request, and only during their Phys_CreateFluid call.
- * These are read-only checks of the local game's script variables. */
+ * These are read-only checks of the local game's script variables.
+ *
+ * The Steam and retail 1.1 executables carry a copy-protection wrapper, so
+ * their file headers differ from the unwrapped build this was written on.
+ * Recognise the game by its code in memory instead. The check runs when the
+ * game starts PhysX, after any wrapper has unpacked it, and only reads. The
+ * three sites also hold the script-variable addresses TaggedRequest reads.
+ * GameCode reads through ReadGame, so a different image fails the check
+ * instead of faulting. */
+static BOOL ReadGame(UINT_PTR address, void *out, SIZE_T size);
+static BOOL GameCode(UINT_PTR address, const char *bytes, SIZE_T size)
+{
+    BYTE code[16];
+    return size <= sizeof(code) && ReadGame(address, code, size) && !memcmp(code, bytes, size);
+}
+
 static BOOL SparkLayoutSupported(void)
 {
-    const BYTE *exe = (const BYTE *)GetModuleHandleW(NULL);
-    const IMAGE_NT_HEADERS *nt;
-    if ((UINT_PTR)exe != 0x400000) return FALSE;
-    nt = (const IMAGE_NT_HEADERS *)(exe + ((const IMAGE_DOS_HEADER *)exe)->e_lfanew);
-    return nt->FileHeader.TimeDateStamp == 0x49f72584 && nt->OptionalHeader.SizeOfImage == 0x8476000 &&
-           !memcmp(exe + 0x1bbb63, "\x89\x35\xa8\xd1\x77\x08", 6) &&  /* stack[36] */
-           !memcmp(exe + 0x1bdd64, "\x8b\x0d\x5c\xd2\x77\x08\xd9\x04\x8d\x98\x19\x7e\x08", 13) &&
-           !memcmp(exe + 0x187545, "\x8b\x92\xa0\x01\x00\x00\x8d\x44\x24\x20\x50\xff\xd2", 13);
+    float values[2];
+    unsigned slots[2];
+    return (UINT_PTR)GetModuleHandleW(NULL) == 0x400000 &&
+           GameCode(0x5bbb63, "\x89\x35\xa8\xd1\x77\x08", 6) &&  /* stack[36] */
+           GameCode(0x5bdd64, "\x8b\x0d\x5c\xd2\x77\x08\xd9\x04\x8d\x98\x19\x7e\x08", 13) &&
+           GameCode(0x587545, "\x8b\x92\xa0\x01\x00\x00\x8d\x44\x24\x20\x50\xff\xd2", 13) &&
+           ReadGame(0x0877d1a8, &slots[0], 4) && ReadGame(0x0877d25c, &slots[1], 4) &&
+           ReadGame(0x087e1998, &values[0], 4) && ReadGame(0x087e1998 + 4095 * 4, &values[1], 4);
 }
 
 static unsigned SparkRequest(const volatile float *values, unsigned stack, unsigned param)
@@ -1409,27 +1424,26 @@ static BOOL InspectSparkTable(const SparkTrace *t, SparkCheck *check, unsigned m
  * Check those paths and the frame timer independently of CPU routing. */
 static BOOL SparkRenderLayout(void)
 {
-    const BYTE *exe = (const BYTE *)GetModuleHandleW(NULL);
-    if (!g_sparkLayout || (UINT_PTR)exe != 0x400000 ||
-        memcmp(exe + 0x1bdda1, "\xb9\x78\x8d\x7b\x08", 5) ||
-        memcmp(exe + 0x1760b7, "\x8b\x56\x04\x8b\x42\x6c", 6) ||
-        memcmp(exe + 0x181e80, "\x8b\x6b\x64\x03\xef", 5) ||
-        memcmp(exe + 0x16e585, "\x8d\x71\x48\x33\xdb", 5) ||
-        memcmp(exe + 0x1822d7, "\x6b\xc9\x6c\x8b\x4c\x19\x58", 7) ||
-        memcmp(exe + 0x1be1d0, "\x89\x46\x64", 3) ||
-        memcmp(exe + 0x10aa72, "\x81\xc1\x50\x04\xb5\x02", 6) ||
-        memcmp(exe + 0x1bc236, "\x68\x30\x5c\x69\x00\x89\x15\x8c\xd1\x77\x08", 11) ||
-        memcmp(exe + 0x1be1bf, "\xa1\x8c\xd1\x77\x08", 5) ||
-        memcmp(exe + 0x2730c0, "\x6a\x02\xb9\xb4\xcb\x6d\x00", 7) ||
-        memcmp(exe + 0x2730e0, "\x6a\x05\xb9\xa4\xd5\x6d\x00", 7) ||
-        memcmp(exe + 0x7f434, "\xb9\xb4\xcb\x6d\x00\xe8\x27\xca\xf8\xff", 10) ||
-        memcmp(exe + 0x7f884, "\xb9\xa4\xd5\x6d\x00\xe8\xd7\xc5\xf8\xff", 10) ||
-        memcmp(exe + 0x90a27, "\x33\xdb\x8b\xe9\x89\x5d\x08", 7) ||
-        memcmp(exe + 0x90a64, "\x6b\xf6\x6c\x8b\x54\x31\x2c", 7) ||
-        memcmp(exe + 0x90a72, "\xe8\x94\x40\xf7\xff\x85\xc0\x74", 8) ||
-        memcmp(exe + 0x9081f, "\x8b\x34\x91\x6b\xf6\x6c\x03\x30", 8) ||
-        memcmp(exe + 0x90880, "\x57\x56\x53\xe8\xe8\xe1\x17\x00", 8) ||
-        memcmp(exe + 0x12775e, "\xd9\x1d\x68\xc5\x77\x08", 6)) return FALSE;
+    if (!g_sparkLayout ||
+        !GameCode(0x5bdda1, "\xb9\x78\x8d\x7b\x08", 5) ||
+        !GameCode(0x5760b7, "\x8b\x56\x04\x8b\x42\x6c", 6) ||
+        !GameCode(0x581e80, "\x8b\x6b\x64\x03\xef", 5) ||
+        !GameCode(0x56e585, "\x8d\x71\x48\x33\xdb", 5) ||
+        !GameCode(0x5822d7, "\x6b\xc9\x6c\x8b\x4c\x19\x58", 7) ||
+        !GameCode(0x5be1d0, "\x89\x46\x64", 3) ||
+        !GameCode(0x50aa72, "\x81\xc1\x50\x04\xb5\x02", 6) ||
+        !GameCode(0x5bc236, "\x68\x30\x5c\x69\x00\x89\x15\x8c\xd1\x77\x08", 11) ||
+        !GameCode(0x5be1bf, "\xa1\x8c\xd1\x77\x08", 5) ||
+        !GameCode(0x6730c0, "\x6a\x02\xb9\xb4\xcb\x6d\x00", 7) ||
+        !GameCode(0x6730e0, "\x6a\x05\xb9\xa4\xd5\x6d\x00", 7) ||
+        !GameCode(0x47f434, "\xb9\xb4\xcb\x6d\x00\xe8\x27\xca\xf8\xff", 10) ||
+        !GameCode(0x47f884, "\xb9\xa4\xd5\x6d\x00\xe8\xd7\xc5\xf8\xff", 10) ||
+        !GameCode(0x490a27, "\x33\xdb\x8b\xe9\x89\x5d\x08", 7) ||
+        !GameCode(0x490a64, "\x6b\xf6\x6c\x8b\x54\x31\x2c", 7) ||
+        !GameCode(0x490a72, "\xe8\x94\x40\xf7\xff\x85\xc0\x74", 8) ||
+        !GameCode(0x49081f, "\x8b\x34\x91\x6b\xf6\x6c\x03\x30", 8) ||
+        !GameCode(0x490880, "\x57\x56\x53\xe8\xe8\xe1\x17\x00", 8) ||
+        !GameCode(0x52775e, "\xd9\x1d\x68\xc5\x77\x08", 6)) return FALSE;
     return TRUE;
 }
 
@@ -2077,8 +2091,11 @@ void *__cdecl Proxy_NxCreatePhysicsSDK(unsigned ver, void *alloc, void *out, con
     g_cpuIter = CpuIterSetting();
     g_sparkLayout = !g_multiGpu && SparkLayoutSupported();
     g_recycle = g_sparkLayout && Enabled("CRYO_PHYSX_RECYCLE", TRUE) && VerifiedGame();
-    LogLine(g_sparkLayout ? "Chronos CPU routing ready for tagged sparks" :
-                            "Chronos CPU routing unavailable, keeping normal routing");
+    LogLine(g_multiGpu ? "Chronos CPU routing off with extra GPU compartments, keeping normal routing" :
+            !g_sparkLayout ? "Chronos CPU routing unavailable: game code not recognised, keeping normal routing" :
+            g_recycle ? "Chronos CPU routing ready for tagged sparks (spark reuse on)" :
+            VerifiedGame() ? "Chronos CPU routing ready for tagged sparks (spark reuse off)" :
+                             "Chronos CPU routing ready for tagged sparks (spark reuse off: executable not the tested build)");
     {
         char value[8];
         DWORD n = GetEnvironmentVariableA("CRYO_PHYSX_STEP", value, sizeof(value));

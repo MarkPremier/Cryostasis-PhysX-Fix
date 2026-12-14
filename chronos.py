@@ -91,8 +91,14 @@ def write_atomic(path, data, staging):
 
 
 def run(root, action):
-    if action == "cpu-sparks" and hashlib.sha256((root / "Cryostasis.exe").read_bytes()).hexdigest() != CPU_GAME:
-        raise ValueError("CPU spark markers require the verified game build")
+    exe = root / "Cryostasis.exe"
+    if action == "cpu-sparks" and not (exe.is_file() and hashlib.sha256(exe.read_bytes()).hexdigest() == CPU_GAME):
+        # Steam and retail 1.1 executables wrap the same game in copy
+        # protection. The 1.3.1-rc8 DLL recognises the game by its code once
+        # it is running and otherwise keeps the sparks on the normal route.
+        print("Note: this Cryostasis.exe is not the build the CPU sparks were tested with.")
+        print("The DLL (1.3.1-rc8 or later) checks the running game and uses CPU sparks only if it")
+        print("recognises it. After playing, look for 'Chronos CPU routing ready' in PhysXFluidFix.log.")
     plans = []
     migrations = []
     staging = root / BACKUPS

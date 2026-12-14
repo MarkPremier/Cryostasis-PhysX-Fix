@@ -1,4 +1,6 @@
 """Exercise the optional installer on an isolated copy of the user's scripts."""
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -96,16 +98,20 @@ with TemporaryDirectory() as tmp:
     assert clean == originals[gfx]
     # The CPU option adds only the short-lived marker around each new fluid.
     # Unmarked impact sparks still use the original route.
+    # Other executables (Steam, retail) are accepted with a note; the DLL
+    # decides at run time whether it recognises the game.
     (root / "Cryostasis.exe").write_bytes(b"fixture")
-    try:
+    out = io.StringIO()
+    with redirect_stdout(out):
         c.run(root, "cpu-sparks")
-    except ValueError as error:
-        assert "game build" in str(error)
-    else:
-        raise AssertionError("Wrong game accepted")
-    with patch.object(c, "CPU_GAME", hashlib.sha256(b"fixture").hexdigest()):
+    assert "not the build the CPU sparks were tested with" in out.getvalue()
+    assert c.run(root, "check") == "cpu-sparks"
+    c.run(root, "setup-once")
+    out = io.StringIO()
+    with patch.object(c, "CPU_GAME", hashlib.sha256(b"fixture").hexdigest()), redirect_stdout(out):
         c.run(root, "cpu-sparks")
         c.run(root, "cpu-sparks")
+    assert "Note:" not in out.getvalue()
     check_tree()
     assert c.run(root, "check") == "cpu-sparks"
     tagged = gfx.read_bytes()

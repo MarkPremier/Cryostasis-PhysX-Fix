@@ -229,6 +229,21 @@ static void PoolTable(void)
     puts("Passed: pinned-pool gauge table matches a reference over 400k operations");
 }
 
+/* rc8 recognises the game by its code in memory. Outside the game the
+ * check must fail quietly: unmapped or foreign addresses read as no match. */
+static void GameLayout(void)
+{
+    static const char sample[] = "\x89\x35\xa8\xd1\x77\x08";
+    assert(GameCode((UINT_PTR)sample, sample, 6));
+    assert(!GameCode((UINT_PTR)sample, "\x89\x35\xa8\xd1\x77\x09", 6));
+    assert(!GameCode(0x10, sample, 6) && !GameCode(UINT_MAX - 2, sample, 6));
+    assert(!GameCode((UINT_PTR)sample, sample, 17));
+    assert(!SparkLayoutSupported());
+    g_sparkLayout = FALSE;
+    assert(!SparkRenderLayout() && !TaggedRequest());
+    puts("Passed: game code check reads safely and rejects a process that isn't the game");
+}
+
 static unsigned *g_firstCtx;
 
 static void Smoke(void)
@@ -926,6 +941,7 @@ int main(int argc, char **argv)
     RenderTest();
     SparkStudyTest();
     PoolTable();
+    GameLayout();
     Smoke();
     return 0;
 }
