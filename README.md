@@ -1,6 +1,6 @@
 # Cryostasis PhysX Fix
 
-**[Download RC10 for Windows](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/download/v1.3.1-rc10/Cryostasis-PhysX-Fix-v1.3.1-rc10.zip)** · [Release notes](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.1-rc10) · [Stable 1.3.0](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.0)
+**[Download RC10 for Windows](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/download/v1.3.1-rc10/Cryostasis-PhysX-Fix-v1.3.1-rc10.zip)** · [Latest release notes](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/latest) · [Previous release 1.3.0](https://github.com/MarkPremier/Cryostasis-PhysX-Fix/releases/tag/v1.3.0)
 
 Keep Advanced PhysX enabled in *Cryostasis* (2009). The fix handles the 16-fluid GPU limit
 behind the “Could not create fluid” crash in Beasts, Poison and Chronos. It also improves
@@ -44,7 +44,7 @@ have finished with them.
 
 In one fight with this routing, **78 of 99 bursts** ran on the GPU and 21 on the CPU.
 All 99 reached the draw lists and expired. The fight averaged about 51 fps, with
-no GPU timeout. This is a release candidate. The intermittent freeze may still occur.
+no GPU timeout. The intermittent freeze may still occur.
 If effects freeze, exit and restart the game. Set `CRYO_PHYSX_GPU_SPARKS=0` before
 launch to keep tagged Chronos sparks on the CPU.
 
